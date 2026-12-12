@@ -22,6 +22,12 @@ pub fn status_to_str(status: CuestStatus) -> &'static str {
         CUEST_STATUS_UNSUPPORTED_ARCHITECTURE => "unsupported architecture",
         CUEST_STATUS_INVALID_PLAN => "invalid plan",
         CUEST_STATUS_HOME_NOT_FOUND => "home directory not found",
+        #[cfg(feature = "api-v0_3")]
+        CUEST_STATUS_UNRECOVERABLE_ERROR => "unrecoverable error",
+        #[cfg(feature = "api-v0_3")]
+        CUEST_STATUS_UNRECOVERABLE_ON_ENTRY => "unrecoverable state on entry",
+        #[cfg(feature = "api-v0_3")]
+        CUEST_STATUS_EXCEEDS_MAX_L => "angular momentum exceeds the maximum supported L",
         _ => "unrecognized status code",
     }
 }
@@ -44,6 +50,23 @@ mod tests {
         assert_eq!(CUEST_VERSION, version);
         // Binding canary: update together with a cuEST version bump (see
         // readme).
+        #[cfg(feature = "api-v0_3")]
+        assert_eq!((CUEST_VER_MAJOR, CUEST_VER_MINOR, CUEST_VER_PATCH), (0, 3, 0));
+        #[cfg(not(feature = "api-v0_3"))]
         assert_eq!((CUEST_VER_MAJOR, CUEST_VER_MINOR, CUEST_VER_PATCH), (0, 2, 2));
+    }
+
+    /// Compile-time presence proof of the API-version gating: a
+    /// v0.3.0-only item exists exactly when `api-v0_3` is enabled, and the
+    /// version constants follow the selected level.
+    #[test]
+    fn cpu_api_surface_gate() {
+        #[cfg(feature = "api-v0_3")]
+        {
+            let _ = &crate::ffi::cuestDirectIntPlanDestroy;
+            assert_eq!(CUEST_VERSION, 300);
+        }
+        #[cfg(not(feature = "api-v0_3"))]
+        assert_eq!(CUEST_VERSION, 202);
     }
 }

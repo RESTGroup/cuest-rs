@@ -4,7 +4,7 @@ description = "cuEST C binding FFI"
 readme = "readme.md"
 
 rust-version.workspace = true
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -19,10 +19,22 @@ links = "cuEST"
 libloading = { version = "0.8", optional = true }
 
 [features]
-default = ["dynamic_loading"]
+default = ["api-v0_3", "fallback_dynamic_loading"]
 
-# Dynamic library loading support (default). Disable for static linking.
+# API versions of original cuEST (cumulative).
+api-v0_2 = []            # base API (cuEST v0.2.2)
+api-v0_3 = ["api-v0_2"]  # adds the v0.3.0 API (direct J/K, grid-k exchange, Hessians, DF MO derivative)
+
+# Explicit dynamic library loading support (via `libloading`).
 dynamic_loading = ["dep:libloading"]
 
+# Explicit link-time linking against `libcuest` (plus the mandatory cuBLAS
+# and cuSolver co-links; see `build.rs`).
+static_linking = []
+
+# Default loading mode: dynamic loading unless an explicit loading mode is
+# enabled (see `build.rs`).
+fallback_dynamic_loading = ["dep:libloading"]
+
 [package.metadata.docs.rs]
-features = ["dynamic_loading"]
+features = ["api-v0_3"]

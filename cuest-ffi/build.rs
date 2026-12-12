@@ -1,13 +1,24 @@
 //! Build script for `cuest-ffi`.
 //!
-//! Link flags are emitted only in static linking mode (when the
-//! `dynamic_loading` feature is disabled). In dynamic loading mode (the
-//! default) nothing is linked at build time; `libcuest` is loaded at runtime.
+//! Loading modes:
+//! - `dynamic_loading`: the cuEST shared library is loaded at runtime via
+//!   `libloading`; nothing is linked at build time.
+//! - `static_linking`: `libcuest` (plus the mandatory cuBLAS and cuSolver
+//!   co-links) is linked at build time, with search paths discovered below.
+//! - `fallback_dynamic_loading` (default): dynamic loading unless one of the
+//!   explicit modes above is enabled. Because cargo features are additive and
+//!   unify across the dependency graph, the fallback must be overridable by an
+//!   explicit mode feature — the build script resolves the modes and emits
+//!   `cargo:rustc-cfg=feature="dynamic_loading"` for the fallback.
 //!
 //! Missing libraries produce warnings instead of build failures, so that
 //! `cargo check` and documentation builds succeed without cuEST installed.
 
 use std::path::{Path, PathBuf};
+
+fn has_feature(name: &str) -> bool {
+    std::env::var(format!("CARGO_FEATURE_{}", name.to_uppercase())).is_ok()
+}
 
 /// Split an environment variable path list into individual paths.
 fn split_paths(paths: &str) -> Vec<String> {
@@ -82,10 +93,27 @@ fn dir_contains_libcuest(path: &Path) -> bool {
 }
 
 fn main() {
-    if std::env::var("CARGO_FEATURE_DYNAMIC_LOADING").is_ok() {
+    let dynamic_loading = has_feature("dynamic_loading");
+    let static_linking = has_feature("static_linking");
+    let fallback = has_feature("fallback_dynamic_loading");
+
+    if dynamic_loading && static_linking {
+        panic!("Both `dynamic_loading` and `static_linking` features are active, this is a bug");
+    }
+    if !dynamic_loading && !static_linking && !fallback {
+        panic!("None of `dynamic_loading`, `static_linking` or `fallback_dynamic_loading` features are active, this is a bug");
+    }
+
+    if !dynamic_loading && !static_linking {
+        // Fallback mode: enable the `dynamic_loading` cfg for this build.
+        println!("cargo:rustc-cfg=feature=\"dynamic_loading\"");
+        return;
+    }
+    if dynamic_loading {
         return;
     }
 
+    // Explicit static linking: emit the link flags.
     let env_cuest =
         ["CUEST_LIB_DIR", "REST_EXT_DIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH"];
     let env_cuda = ["CUDA_HOME", "CUDA_PATH", "CUDA_ROOT", "CUDA_TOOLKIT_ROOT_DIR"];
@@ -113,7 +141,7 @@ fn main() {
         println!(
             "cargo:warning=libcuest library not found in the candidate search paths; \
              static linking will likely fail. Set CUEST_LIB_DIR (or REST_EXT_DIR) to the \
-             cuEST installation prefix, or keep the default `dynamic_loading` feature."
+             cuEST installation prefix, or keep the default loading mode."
         );
     }
 

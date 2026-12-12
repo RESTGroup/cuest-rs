@@ -21,4 +21,4 @@ license = "Apache-2.0"
 # default-features = false: the loading mode (dynamic_loading) must be selected
 # exclusively through the `cuest-cudarc` crate's features. Otherwise cuest-ffi's
 # own defaults are always unified in and cannot be disabled by the safe crate.
-cuest-ffi = { path = "cuest-ffi", version = "0.1.0", default-features = false }
+cuest-ffi = { path = "cuest-ffi", version = "0.2.0", default-features = false }
