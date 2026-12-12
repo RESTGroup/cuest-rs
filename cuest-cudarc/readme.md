@@ -14,7 +14,7 @@ the `cuest-ffi` crate of this workspace.
 | Crate | [![Crate](https://img.shields.io/crates/v/cuest-cudarc.svg)](https://crates.io/crates/cuest-cudarc) |
 | API Document | [![API Documentation](https://docs.rs/cuest-cudarc/badge.svg)](https://docs.rs/cuest-cudarc) |
 | Repository | [![Repository](https://img.shields.io/badge/github-RESTGroup%2Fcuest--rs-blue.svg)](https://github.com/RESTGroup/cuest-rs) |
-| Bound library | [![cuEST v0.2.2](https://img.shields.io/badge/cuEST-v0.2.2-76b900.svg)](https://developer.nvidia.com/cuest) |
+| Bound library | [![cuEST v0.2.2 \| v0.3.0](https://img.shields.io/badge/cuEST-v0.2.2%20%7C%20v0.3.0-76b900.svg)](https://developer.nvidia.com/cuest) |
 
 ## Usage
 
@@ -80,13 +80,25 @@ primitives), which is *not* the convention of standard basis files. Use
 `cuest_cudarc::shell::normalize_coefficients`) to convert coefficients taken
 from a basis file (`.gbs` and friends); do not normalize twice.
 
-## Loading modes
+## API version and loading modes
 
-- **Dynamic loading** (default, `dynamic_loading` feature): the cuEST shared
-  library is loaded at runtime; set `CUEST_DYLOAD` to the library path, or let
-  `cuest-ffi` search standard locations.
-- **Static linking** (`--no-default-features`): links `libcuest` at build time
+Both are selected through cargo features (forwarded to `cuest-ffi`):
+
+- **API version** (cumulative): `api-v0_2` (cuEST v0.2.2 base), `api-v0_3`
+  (cuEST v0.3.0; default) adds direct J/K, grid-k exchange, Hessian computes
+  and the DF MO derivative.
+- **Dynamic loading** (`dynamic_loading`): the cuEST shared library is loaded
+  at runtime; set `CUEST_DYLOAD` to the library path, or let `cuest-ffi`
+  search standard locations.
+- **Static linking** (`static_linking`): links `libcuest` at build time
   (`CUEST_LIB_DIR` overrides the search path).
+- **Fallback** (`fallback_dynamic_loading`, default): dynamic loading unless
+  an explicit loading mode is enabled.
+
+`CuestContext::new` accepts a library whose `(major, minor)` version differs
+from the bound API, printing a warning to stderr once per process (use
+`CuestContext::version` for programmatic checks). Calls introduced by a newer
+API than the loaded library fail at their first call (missing symbol).
 
 ## Thread safety
 
@@ -97,9 +109,10 @@ point). cuEST documents no further thread-safety guarantees.
 ## Testing
 
 Tests are split by name. The pure-Rust unit tests are `cpu_*` — no GPU and no
-cuEST library needed — and are what CI runs (`cargo test --workspace cpu`). The
-end-to-end tests are `gpu_*` and `#[ignore]`d; they need a GPU plus a local
-cuEST installation:
+cuEST library needed — and are what CI runs on stable across the feature
+matrix (locally, `cargo test --workspace cpu` runs them all). The end-to-end
+tests are `gpu_*` and `#[ignore]`d; they need a GPU plus a local cuEST
+installation:
 
 ```bash
 CUEST_DYLOAD=/path/to/libcuest.so LD_LIBRARY_PATH=/usr/local/cuda/lib64 \

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate git Co-authored-by trailers for AI code agents.
+# Generate git Co-authored-by trailers for AI code agents (RSTSR convention).
 #
 # Usage:
 #   coauthor.sh --agent "Codex" --model "glm-5.2"
@@ -21,7 +21,7 @@ while [[ $# -gt 0 ]]; do
     --model) model="${2:-}"; shift 2 ;;
     -h|--help)
       echo "Usage: coauthor.sh --agent \"<Agent Name>\" --model \"<Model Name>\""
-      echo "Generates Co-authored-by trailers (agent + model)."
+      echo "Generates Co-authored-by trailers (agent + model) per RSTSR convention."
       exit 0 ;;
     *) echo "coauthor.sh: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -35,6 +35,7 @@ agent_canonical() {
     "codex")       echo "Codex" ;;
     "opencode")    echo "OpenCode" ;;
     "zcode")       echo "ZCode" ;;
+    "deepseek harness") echo "Deepseek Harness" ;;
     "step"|"stepfun"|"step code") echo "Step Code" ;;
     *)             echo "$1" ;;
   esac
@@ -47,7 +48,10 @@ agent_email() {
     "claude code") echo "noreply@anthropic.com" ;;
     "codex")       echo "noreply@openai.com" ;;
     "opencode")    echo "219766164+opencode-agent[bot]@users.noreply.github.com" ;;
+    # ZCode is developed by Zhipu (as the GLM models), so shares the GLM email
     "zcode")       echo "service@zhipuai.cn" ;;
+    # Deepseek Harness is developed by DeepSeek (as the deepseek* models), so shares the DeepSeek email
+    "deepseek harness") echo "service@deepseek.com" ;;
     "step"|"stepfun"|"step code") echo "opensource@stepfun.com" ;;
     *)             echo "" ;;
   esac

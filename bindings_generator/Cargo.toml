@@ -1,0 +1,18 @@
+# Standalone crate outside the cargo workspace (see the root `exclude`), so
+# nothing is inherited from the workspace package.
+[package]
+name = "generate-ffi"
+version = "0.1.0"
+publish = false
+description = "Offline bindings generator for cuest-ffi (not published)"
+edition = "2021"
+rust-version = "1.82"
+repository = "https://github.com/RESTGroup/cuest-rs"
+license = "Apache-2.0"
+
+[dependencies]
+# Pinned exactly: the committed generated output must be reproducible.
+bindgen = "=0.73.2"
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

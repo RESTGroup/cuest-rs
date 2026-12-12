@@ -55,14 +55,29 @@ fn to_host(stream: &Arc<CudaStream>, slice: &CudaSlice<f64>) -> Vec<f64> {
 fn gpu_handle_settings_and_queries() {
     let (context, _stream) = context_and_stream();
 
-    // Runtime version matches the bindings (context creation would have
-    // failed with `UnsupportedVersion` otherwise).
-    let needed = (
-        cuest_cudarc::cuest_ffi::ffi::CUEST_VER_MAJOR,
-        cuest_cudarc::cuest_ffi::ffi::CUEST_VER_MINOR,
-        cuest_cudarc::cuest_ffi::ffi::CUEST_VER_PATCH,
+    // The cached version accessor agrees with a fresh runtime query. It may
+    // differ from the bound API version when `CUEST_DYLOAD` points at a
+    // library of another (major, minor); context creation only warns then.
+    use cuest_cudarc::cuest_ffi::ffi;
+    let handle = context.raw_handle();
+    let raw = {
+        let (mut major, mut minor, mut patch) = (0u32, 0u32, 0u32);
+        let statuses = unsafe {
+            [
+                ffi::cuestGetMajorVersion(handle, &mut major),
+                ffi::cuestGetMinorVersion(handle, &mut minor),
+                ffi::cuestGetPatchVersion(handle, &mut patch),
+            ]
+        };
+        assert!(statuses.iter().all(|&status| status == ffi::CUEST_STATUS_SUCCESS));
+        (major, minor, patch)
+    };
+    assert_eq!(context.version(), raw);
+    // Binding canary: compile-time constants are self-consistent.
+    assert_eq!(
+        ffi::CUEST_VER_MAJOR * 10000 + ffi::CUEST_VER_MINOR * 100 + ffi::CUEST_VER_PATCH,
+        ffi::CUEST_VERSION
     );
-    assert_eq!(context.version(), needed);
 
     // Math mode round trip.
     assert_eq!(context.math_mode().expect("get math mode"), CuestMathMode::Default);

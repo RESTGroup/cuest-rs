@@ -69,16 +69,27 @@
 //! # }
 //! ```
 //!
-//! # Loading modes
+//! # API version and loading modes
 //!
-//! The loading mode is selected through this crate's features (matching
+//! Both are selected through this crate's features (forwarded to
 //! `cuest-ffi`):
 //!
-//! - **Dynamic loading** (default, `dynamic_loading` feature): the cuEST shared
-//!   library is loaded at runtime; set `CUEST_DYLOAD` or see
-//!   [`cuest_ffi::ffi_dynamic`] for the search order.
-//! - **Static linking** (`--no-default-features`): links `libcuest` at build
-//!   time (`CUEST_LIB_DIR` overrides the search path).
+//! - **API version** (cumulative): `api-v0_2` (cuEST v0.2.2 base), `api-v0_3`
+//!   (cuEST v0.3.0; default) adds direct J/K, grid-k exchange, Hessian computes
+//!   and the DF MO derivative.
+//! - **Dynamic loading** (`dynamic_loading`): the cuEST shared library is
+//!   loaded at runtime; set `CUEST_DYLOAD` or see [`cuest_ffi::ffi`] for the
+//!   search order.
+//! - **Static linking** (`static_linking`): links `libcuest` at build time
+//!   (`CUEST_LIB_DIR` overrides the search path).
+//! - **Fallback** (`fallback_dynamic_loading`, default): dynamic loading unless
+//!   an explicit mode is enabled.
+//!
+//! [`CuestContext::new`] accepts a library whose `(major, minor)` version
+//! differs from the bound API, printing a warning to stderr once per
+//! process; use [`CuestContext::version`] for programmatic checks. Calls
+//! introduced by a newer API than the loaded library fail at their first
+//! call (missing symbol).
 //!
 //! # Thread safety
 //!

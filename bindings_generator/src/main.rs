@@ -1,0 +1,1129 @@
+//! Offline bindings generator for the `cuest-ffi` crate (cudarc-style:
+//! bindgen as a library, post-processing with `syn`/`quote`, committed
+//! output).
+//!
+//! For every supported cuEST version (see [`VERSIONS`]) the generator runs
+//! bindgen on that version's public C headers, verifies the API diff against
+//! the previous version, and writes the committed files of
+//! `cuest-ffi/src/ffi/`. Allowed diff categories:
+//!
+//! - **additions** (new items): gated `#[cfg(feature = "api-vX_Y")]`;
+//! - **removals** (v0.3.0 replacing reserved `CUEST_*_NONE = 0` placeholders by
+//!   real attributes is the known case): kept with `#[cfg(all(feature =
+//!   "api-vX_Y", not(feature = "api-vX+1_Y")))]`, i.e. visible only when
+//!   binding the older API;
+//! - **version constants** (`CUEST_VERSION`, `CUEST_VER_*`): emitted as `cfg`
+//!   switch pairs.
+//!
+//! Any other common-item difference (changed signature, struct field, enum
+//! value, ...) aborts the generation: a breaking release needs a design
+//! change, not a silent regeneration. Removal-then-re-addition of one item
+//! across versions is also rejected.
+//!
+//! The generated files are:
+//!
+//! - `ffi_content.rs`: the bindgen types/constants, plus one `unsafe` wrapper
+//!   per C function — with feature `dynamic_loading` each symbol is resolved
+//!   lazily on first use (per-symbol `AtomicPtr` cache), otherwise the linked
+//!   symbol is called. Items introduced after the base version carry
+//!   `#[cfg(feature = "api-vX_Y")]` gates in both loading modes; removed items
+//!   are kept at the end of the file, gated to the older API.
+//! - `loader.rs`: the dynamic-loading facts (library names, candidate search
+//!   order, probe symbol, panic texts).
+//! - `mod.rs`: module glue (`MOD_NAME`, child modules, re-exports).
+//!
+//! Usage, from the repository root (both header installations required;
+//! headers are proprietary NVIDIA software and are not vendored):
+//!
+//! ```bash
+//! CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
+//! CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
+//!     cargo run --locked --manifest-path bindings_generator/Cargo.toml
+//! ```
+//!
+//! `-- --check` regenerates into a temporary directory and compares against
+//! the committed files (non-zero exit on drift).
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use bindgen::EnumVariation;
+use proc_macro2::TokenStream;
+use quote::{quote, ToTokens};
+use syn::{Attribute, ForeignItem, ForeignItemFn, Item, Visibility};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// ## Version table
+
+/// (feature suffix, header install dir env var). The first row is the base
+/// version: its items are emitted without gates. Feature names are
+/// `api-<suffix>` (`v0_3` -> `api-v0_3`) and must be declared cumulatively
+/// in `cuest-ffi/Cargo.toml`.
+const VERSIONS: &[(&str, &str)] =
+    &[("v0_2", "CUEST_INSTALL_DIR_V0_2"), ("v0_3", "CUEST_INSTALL_DIR_V0_3")];
+
+/// Constants that encode the upstream version: the only allowed common-item
+/// difference between header sets, emitted as `cfg(feature = "api-vX_Y")` /
+/// `cfg(not(...))` switch pairs.
+const VERSION_CONST_NAMES: &[&str] =
+    &["CUEST_VERSION", "CUEST_VER_MAJOR", "CUEST_VER_MINOR", "CUEST_VER_PATCH"];
+
+fn feature_of(suffix: &str) -> String {
+    format!("api-{suffix}")
+}
+
+fn header_path(install_dir: &str) -> String {
+    format!("{install_dir}/include/cuest.h")
+}
+
+// ## Paths
+
+/// Repository root: the nearest ancestor of this crate that holds the
+/// `cuest-ffi` crate, whatever the generator's own depth.
+fn repo_root() -> Result<PathBuf> {
+    let mut dir = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+    loop {
+        if dir.join("cuest-ffi/Cargo.toml").is_file() {
+            return Ok(dir);
+        }
+        if !dir.pop() {
+            return Err(
+                "cannot locate the repository root: no ancestor of this crate holds `cuest-ffi/Cargo.toml`"
+                    .into(),
+            );
+        }
+    }
+}
+
+fn module_dir() -> Result<PathBuf> {
+    Ok(repo_root()?.join("cuest-ffi/src/ffi"))
+}
+
+fn check_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/check")
+}
+
+// ## Bindgen invocation and post-processing
+
+const BINDGEN_ALLOWLIST_FUNCTION: &str = "cuest.*";
+const BINDGEN_ALLOWLIST_TYPE: &str = "cuest.*";
+const BINDGEN_ALLOWLIST_VAR: &str = "CUEST.*";
+
+fn run_bindgen(install_dir: &str) -> Result<String> {
+    let bindings = bindgen::Builder::default()
+        .header(header_path(install_dir))
+        .allowlist_function(BINDGEN_ALLOWLIST_FUNCTION)
+        .allowlist_type(BINDGEN_ALLOWLIST_TYPE)
+        .allowlist_var(BINDGEN_ALLOWLIST_VAR)
+        .default_enum_style(EnumVariation::NewType { is_bitfield: false, is_global: true })
+        .use_core()
+        .merge_extern_blocks(true)
+        .layout_tests(false)
+        .generate()?;
+    Ok(bindings.to_string())
+}
+
+/// The `/* automatically generated by rust-bindgen ... */` banner line of
+/// the raw output; re-emitted atop `ffi_content.rs` (`syn` drops comments).
+fn bindgen_banner(text: &str) -> Result<String> {
+    text.lines()
+        .find(|line| line.contains("automatically generated by rust-bindgen"))
+        .map(str::to_string)
+        .ok_or_else(|| "bindgen output has no version banner".into())
+}
+
+/// Rename bindgen-prefixed enum constants to their bare C names.
+///
+/// bindgen names the constants of a typedef'd C enum as `<enum_t>_<VARIANT>`
+/// (e.g. `cuestStatus_t_CUEST_STATUS_SUCCESS`), while the headers and their
+/// documentation use the bare variant name. Matches Python's
+/// `^\w+_t_([A-Z0-9_]+)$` (greedy prefix, so the last `_t_` wins).
+fn strip_enum_prefix(name: &str) -> Option<String> {
+    let index = name.rfind("_t_")?;
+    let (prefix, suffix) = (&name[..index], &name[index + 3..]);
+    if prefix.is_empty() || suffix.is_empty() {
+        return None;
+    }
+    if !prefix.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    if !suffix.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+        return None;
+    }
+    Some(suffix.to_string())
+}
+
+/// Shorten `::core::` paths to prelude/bare names.
+///
+/// `use core::ffi::*;` is emitted in `ffi_content.rs`; `Option` is in the
+/// prelude. Any other `::core::` path aborts the generation instead of
+/// producing code that silently fails to resolve.
+fn normalize_core_paths(text: &str) -> Result<String> {
+    let text = text.replace("::core::option::Option", "Option");
+    let text = text.replace("::core::ffi::", "");
+    let mut leftover: Vec<String> = Vec::new();
+    let mut rest = &text[..];
+    while let Some(index) = rest.find("::core::") {
+        let word: String = rest[index..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == ':' || *c == '_')
+            .collect();
+        if !leftover.contains(&word) {
+            leftover.push(word.clone());
+        }
+        rest = &rest[index + word.len()..];
+    }
+    if !leftover.is_empty() {
+        return Err(format!("Unhandled ::core:: paths in bindgen output: {leftover:?}").into());
+    }
+    Ok(text)
+}
+
+/// Human-readable kind of a top-level item, for error messages.
+fn item_kind(item: &Item) -> &'static str {
+    match item {
+        Item::Const(_) => "const",
+        Item::Type(_) => "type",
+        Item::Struct(_) => "struct",
+        Item::ForeignMod(_) => "extern block",
+        Item::Use(_) => "use",
+        Item::Impl(_) => "impl",
+        _ => "other",
+    }
+}
+
+// ## Records
+
+/// Kind of a bound item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ItemKind {
+    Const,
+    Fn,
+    Struct,
+    Type,
+}
+
+impl ItemKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Const => "const",
+            ItemKind::Fn => "fn",
+            ItemKind::Struct => "struct",
+            ItemKind::Type => "type",
+        }
+    }
+}
+
+/// Identity of a bound item; orders by kind, then name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Key {
+    kind: ItemKind,
+    name: String,
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} `{}`", self.kind.as_str(), self.name)
+    }
+}
+
+/// One top-level item (or one extern-block function) of one version. Docs
+/// are kept apart from the payload so that doc-only header edits do not look
+/// like API changes; `payload` is the whitespace-normalized token string of
+/// the attribute-free item.
+#[derive(Clone)]
+struct Record {
+    key: Key,
+    docs: Vec<Attribute>,
+    attrs: Vec<Attribute>,
+    payload: String,
+    fn_parts: Option<FnParts>,
+}
+
+/// Signature parts of a function record, for the adapter emitter.
+#[derive(Clone)]
+struct FnParts {
+    vis: Visibility,
+    ident: proc_macro2::Ident,
+    inputs: TokenStream,
+    output: TokenStream,
+    args: Vec<TokenStream>,
+}
+
+fn split_attrs(attrs: &[Attribute]) -> (Vec<Attribute>, Vec<Attribute>) {
+    attrs.iter().cloned().partition(|attr| attr.path().is_ident("doc"))
+}
+
+/// Whitespace-normalized token string.
+fn normalized_tokens(tokens: &TokenStream) -> String {
+    tokens.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Record of a const/type/struct item: split off the doc comments, then take
+/// the payload with the attributes cleared (they are compared separately).
+macro_rules! plain_record {
+    ($kind:ident, $item:expr) => {{
+        let item = $item;
+        let (docs, attrs) = split_attrs(&item.attrs);
+        item.attrs.clear();
+        let payload = normalized_tokens(&item.to_token_stream());
+        Record {
+            key: Key { kind: ItemKind::$kind, name: item.ident.to_string() },
+            docs,
+            attrs,
+            payload,
+            fn_parts: None,
+        }
+    }};
+}
+
+fn record_from_item(item: Item) -> Result<Record> {
+    let mut item = item;
+    let record = match &mut item {
+        Item::Const(item) => plain_record!(Const, item),
+        Item::Type(item) => plain_record!(Type, item),
+        Item::Struct(item) => plain_record!(Struct, item),
+        other => {
+            return Err(
+                format!("unhandled item kind `{}` in record_from_item", item_kind(other)).into()
+            )
+        },
+    };
+    Ok(record)
+}
+
+fn record_from_foreign_fn(func: ForeignItemFn) -> Result<Record> {
+    let ForeignItemFn { vis, sig, .. } = &func;
+    let (docs, attrs) = split_attrs(&func.attrs);
+    let payload = {
+        let mut func = func.clone();
+        func.attrs.clear();
+        normalized_tokens(&func.to_token_stream())
+    };
+    let mut args = Vec::new();
+    for input in &sig.inputs {
+        let syn::FnArg::Typed(pat) = input else {
+            return Err(format!("unsupported receiver in {}", sig.ident).into());
+        };
+        args.push(match &*pat.pat {
+            syn::Pat::Ident(pat_ident) => quote!(#pat_ident),
+            syn::Pat::Wild(_) => quote!(_),
+            other => {
+                return Err(format!(
+                    "unsupported parameter pattern `{}` in {}",
+                    normalized_tokens(&other.to_token_stream()),
+                    sig.ident
+                )
+                .into())
+            },
+        });
+    }
+    Ok(Record {
+        key: Key { kind: ItemKind::Fn, name: sig.ident.to_string() },
+        docs,
+        attrs,
+        payload,
+        fn_parts: Some(FnParts {
+            vis: vis.clone(),
+            ident: sig.ident.clone(),
+            inputs: sig.inputs.to_token_stream(),
+            output: sig.output.to_token_stream(),
+            args,
+        }),
+    })
+}
+
+struct ParsedVersion {
+    suffix: String,
+    banner: String,
+    records: Vec<Record>,
+}
+
+fn parse_version(suffix: &str, install_dir: &str) -> Result<ParsedVersion> {
+    let text = run_bindgen(install_dir)?;
+    let banner = bindgen_banner(&text)?;
+    let text = normalize_core_paths(&text)?;
+    let mut file: syn::File = syn::parse_str(&text)?;
+
+    // Drop constants harvested from system headers (glibc header guards).
+    file.items.retain(|item| match item {
+        Item::Const(item) => !item.ident.to_string().starts_with('_'),
+        _ => true,
+    });
+    // Rename bindgen-prefixed enum constants to their bare C names.
+    for item in &mut file.items {
+        if let Item::Const(item) = item {
+            let name = item.ident.to_string();
+            if let Some(bare) = strip_enum_prefix(&name) {
+                item.ident = proc_macro2::Ident::new(&bare, item.ident.span());
+            }
+        }
+    }
+    // The rename must stay injective; otherwise bare names collide.
+    let mut const_names: Vec<String> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(item) => Some(item.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    const_names.sort();
+    let duplicates: Vec<&String> =
+        const_names.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| &pair[0]).collect();
+    if !duplicates.is_empty() {
+        let mut unique = duplicates;
+        unique.dedup();
+        return Err(format!("enum constant renaming produces duplicates: {unique:?}").into());
+    }
+
+    let mut records = Vec::new();
+    for item in file.items {
+        match item {
+            Item::ForeignMod(foreign_mod) => {
+                for foreign in foreign_mod.items {
+                    match foreign {
+                        ForeignItem::Fn(func) => records.push(record_from_foreign_fn(func)?),
+                        ForeignItem::Static(_) => {
+                            return Err("extern statics are not supported by the emitter".into())
+                        },
+                        other => {
+                            let kind = match &other {
+                                ForeignItem::Macro(_) => "macro",
+                                ForeignItem::Type(_) => "type",
+                                _ => "other",
+                            };
+                            return Err(format!(
+                                "unhandled extern item of kind `{kind}` (expected functions)"
+                            )
+                            .into());
+                        },
+                    }
+                }
+            },
+            item @ (Item::Const(_) | Item::Type(_) | Item::Struct(_)) => {
+                records.push(record_from_item(item)?)
+            },
+            other => {
+                return Err(format!(
+                "unhandled top-level item of kind `{}` (expected const/type/struct/extern items)",
+                item_kind(&other)
+            )
+                .into())
+            },
+        }
+    }
+    if records.is_empty() {
+        return Err("bindgen produced no allowlisted items".into());
+    }
+    Ok(ParsedVersion { suffix: suffix.to_string(), banner, records })
+}
+
+// ## Cross-version diff
+
+/// Per-key result of the cross-version API diff.
+struct VersionDiff {
+    /// Version-constant keys -> `(older, newer, feature of the newer version)`.
+    switches: HashMap<Key, (Record, Record, String)>,
+    /// Keys introduced after the base version -> their
+    /// `#[cfg(feature = "api-vX_Y")]` attribute.
+    gates: HashMap<Key, TokenStream>,
+    /// Records only present in an older version (e.g. v0.3.0 replacing
+    /// reserved `CUEST_*_NONE = 0` placeholders by real attributes), sorted
+    /// by key, each with the `#[cfg(all(feature = "api-vX_Y", not(feature =
+    /// "api-vX+1_Y")))]` attribute that keeps it visible only when binding
+    /// the older API.
+    removed: Vec<(Record, TokenStream)>,
+}
+
+/// Verify that the API diff is either additive or consists of removals, and
+/// compute the per-key gates (see [`VersionDiff`]).
+///
+/// A changed signature/field/value on a common item, or an item that is
+/// removed and later re-added, still aborts.
+fn diff_versions(parsed: &[ParsedVersion]) -> Result<VersionDiff> {
+    let (mut switches, mut gates, mut removed) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let mut base_keys: std::collections::HashSet<Key> =
+        parsed[0].records.iter().map(|record| record.key.clone()).collect();
+    for (index, newer) in parsed.iter().enumerate().skip(1) {
+        let feature = feature_of(VERSIONS[index].0);
+        let newer_keys: std::collections::HashSet<Key> =
+            newer.records.iter().map(|record| record.key.clone()).collect();
+        let older_records: HashMap<Key, Record> = parsed[index - 1]
+            .records
+            .iter()
+            .cloned()
+            .map(|record| (record.key.clone(), record))
+            .collect();
+        let newer_records: HashMap<Key, Record> =
+            newer.records.iter().cloned().map(|record| (record.key.clone(), record)).collect();
+
+        let mut removed_here: Vec<&Key> = base_keys.difference(&newer_keys).collect();
+        let mut introduced: Vec<&Key> = newer_keys.difference(&base_keys).collect();
+        removed_here.sort();
+        introduced.sort();
+
+        for key in &removed_here {
+            if gates.contains_key(*key) {
+                return Err(format!(
+                    "Item {key} is removed in {} after being introduced earlier; \
+                     removal-then-re-addition is not supported by the gate scheme.",
+                    VERSIONS[index].0
+                )
+                .into());
+            }
+            let base_feature = feature_of(VERSIONS[index - 1].0);
+            let gate = quote!(#[cfg(all(feature = #base_feature, not(feature = #feature)))]);
+            removed.insert((*key).clone(), (older_records[*key].clone(), gate));
+        }
+
+        for key in &introduced {
+            if removed.contains_key(*key) {
+                return Err(format!(
+                    "Item {key} re-appears in {} after being removed; \
+                     removal-then-re-addition is not supported by the gate scheme.",
+                    VERSIONS[index].0
+                )
+                .into());
+            }
+            gates.insert((*key).clone(), gate_tokens(&feature));
+        }
+
+        for key in newer_keys.intersection(&base_keys) {
+            let older = &older_records[key];
+            let newest = &newer_records[key];
+            if newest.payload == older.payload
+                && attrs_text(&newest.attrs) == attrs_text(&older.attrs)
+            {
+                continue;
+            }
+            if key.kind == ItemKind::Const && VERSION_CONST_NAMES.contains(&key.name.as_str()) {
+                switches.insert(key.clone(), (older.clone(), newest.clone(), feature.clone()));
+                continue;
+            }
+            return Err(format!(
+                "Non-additive API change in {key} between {} and {}:\n  older: {}\n  newer: {}",
+                VERSIONS[index - 1].0,
+                VERSIONS[index].0,
+                older.payload,
+                newest.payload,
+            )
+            .into());
+        }
+
+        base_keys = newer_keys;
+    }
+    let mut removed: Vec<(Record, TokenStream)> = removed.into_values().collect();
+    removed.sort_by(|left, right| left.0.key.cmp(&right.0.key));
+    Ok(VersionDiff { switches, gates, removed })
+}
+
+fn attrs_text(attrs: &[Attribute]) -> String {
+    attrs.iter().map(|attr| attr.to_token_stream().to_string()).collect::<Vec<_>>().join("\n")
+}
+
+// ## Emitters
+
+const FFI_CONTENT_HEADER: &str = r##"//! Generated by `generate-ffi`; do not edit by hand.
+//!
+//! FFI content of the `ffi` module: the types and constants as bindgen wrote
+//! them, then one `unsafe` wrapper per C function — with feature
+//! `dynamic_loading` each symbol is resolved lazily on first use, otherwise
+//! the linked symbol is called. Items introduced after the base cuEST API
+//! carry `#[cfg(feature = "api-vX_Y")]` gates; items removed by a newer API
+//! are kept at the end of the file, gated to the older API; see the crate
+//! readme for the feature map. `mod.rs` and `loader.rs` complete the module.
+#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]
+#![allow(unused_variables, unused_unsafe, improper_ctypes)]
+#![allow(clippy::missing_safety_doc, clippy::type_complexity, clippy::too_many_arguments)]
+
+#[cfg(feature = "dynamic_loading")]
+use super::lookup;
+
+pub(crate) use core::ffi::*;
+"##;
+
+fn gate_tokens(feature: &str) -> TokenStream {
+    quote!(#[cfg(feature = #feature)])
+}
+
+fn not_gate_tokens(feature: &str) -> TokenStream {
+    quote!(#[cfg(not(feature = #feature))])
+}
+
+/// Emit a const/type/struct record: docs, gate, attributes, item tokens.
+fn emit_item(record: &Record, gate: Option<&TokenStream>) -> TokenStream {
+    let tokens: TokenStream = record.payload.parse().expect("payload re-parses as tokens");
+    let Record { docs, attrs, .. } = record;
+    quote! {
+        #(#docs)* #gate #(#attrs)* #tokens
+    }
+}
+
+/// Emit a version-constant switch pair (newest under the gate).
+fn emit_switch(base: &Record, newest: &Record, feature: &str) -> TokenStream {
+    let newest_tokens: TokenStream = newest.payload.parse().expect("payload re-parses as tokens");
+    let base_tokens: TokenStream = base.payload.parse().expect("payload re-parses as tokens");
+    let gate = gate_tokens(feature);
+    let not_gate = not_gate_tokens(feature);
+    let (newest_docs, newest_attrs) = (&newest.docs, &newest.attrs);
+    let (base_docs, base_attrs) = (&base.docs, &base.attrs);
+    quote! {
+        #(#newest_docs)* #gate #(#newest_attrs)* #newest_tokens
+        #(#base_docs)* #not_gate #(#base_attrs)* #base_tokens
+    }
+}
+
+/// Emit one `unsafe fn` wrapper (lazy lookup / linked symbol).
+fn emit_adapter(record: &Record, gate: Option<&TokenStream>) -> Result<TokenStream> {
+    let Some(parts) = &record.fn_parts else {
+        return Err(format!("record {} is not a function", record.key.name).into());
+    };
+    let FnParts { vis, ident, inputs, output, args } = parts;
+    let docs = &record.docs;
+    Ok(quote! {
+        #(#docs)* #gate
+        #vis unsafe fn #ident(#inputs) #output {
+            #[cfg(feature = "dynamic_loading")]
+            {
+                type _F = unsafe extern "C" fn(#inputs) #output;
+                static _S: core::sync::atomic::AtomicPtr<()> =
+                    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+                let mut _p = _S.load(core::sync::atomic::Ordering::Acquire);
+                if _p.is_null() {
+                    _p = unsafe { lookup(stringify!(#ident)) };
+                    _S.store(_p, core::sync::atomic::Ordering::Release);
+                }
+                let _f: _F = unsafe { core::mem::transmute(_p) };
+                unsafe { _f(#(#args),*) }
+            }
+            #[cfg(not(feature = "dynamic_loading"))]
+            {
+                unsafe extern "C" {
+                    #vis fn #ident(#inputs) #output;
+                }
+                unsafe { #ident(#(#args),*) }
+            }
+        }
+    })
+}
+
+fn emit_ffi_content(newest: &ParsedVersion, diff: &VersionDiff) -> Result<String> {
+    let mut out = String::from(FFI_CONTENT_HEADER);
+    out.push_str(&newest.banner);
+    out.push_str("\n\n");
+    for record in &newest.records {
+        let gate = diff.gates.get(&record.key);
+        let tokens = match record.key.kind {
+            ItemKind::Fn => emit_adapter(record, gate)?,
+            _ => {
+                if let Some((base, newest, feature)) = diff.switches.get(&record.key) {
+                    emit_switch(base, newest, feature)
+                } else {
+                    emit_item(record, gate)
+                }
+            },
+        };
+        out.push_str(&tokens.to_string());
+        out.push('\n');
+    }
+    // Records removed by newer API versions (e.g. reserved `..._NONE = 0`
+    // placeholders replaced by real attributes), gated to the older API.
+    if !diff.removed.is_empty() {
+        out.push_str("// Items of the base API that were removed by a newer API version\n");
+        out.push_str("// (they exist only when binding that older API level).\n\n");
+        for (record, gate) in &diff.removed {
+            let tokens = emit_item(record, Some(gate));
+            out.push_str(&tokens.to_string());
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+// ## Loader and mod.rs (cuEST facts baked into the templates)
+
+const LOADER_RS: &str = r###"//! Generated by `generate-ffi`; do not edit by hand.
+//!
+//! Crate-local dynamic-loading facts of the `ffi` module: the library
+//! names, the candidate search order, the probe symbols and the panic
+//! texts. Symbols are resolved lazily per function; a missing symbol panics
+//! at the first call of that function (see `lookup`).
+//!
+//! # Search order
+//!
+//! 1. User-defined candidates via environment variables `CUEST_DYLOAD_CUEST`
+//!    or `CUEST_DYLOAD`. Values may be library paths or directories.
+//! 2. `LD_LIBRARY_PATH` style discovery via environment variables
+//!    `LD_LIBRARY_PATH` (Linux), `DYLD_LIBRARY_PATH` and
+//!    `DYLD_FALLBACK_LIBRARY_PATH` (macOS), `PATH` (Windows). Note we are not
+//!    distinguishing different operating systems, so all these environment
+//!    variables will be checked on all platforms.
+//! 3. Python interpreter path discovery: for each python interpreter found,
+//!    the library is expected in the `lib` directory of the python
+//!    installation (e.g. `/path/lib/libcuest.so` for a python at
+//!    `/path/bin/python`), or under the `nvidia/cuest` pip wheel layout
+//!    (e.g. `/path/lib/python3.*/site-packages/nvidia/cuest/lib/libcuest.so`).
+//!    - The python interpreter path of `CUEST_PYTHON_PATH` environment
+//!      variable, if set.
+//!    - The conda prefix path of `CONDA_PREFIX` environment variable, if set.
+//!    - The python interpreter path in `PATH` environment variable, if
+//!      exists. Will first check `python`, then `python3`.
+//! 4. Standard system candidates, such as `libcuest.so` in some common
+//!    library directories such as `/usr/lib`, `/usr/local/lib`, and `/lib`.
+//!
+//! For API developers, `loaded_library_paths()` reports what was loaded.
+#![allow(dead_code)]
+
+/// Library name for code and the `CUEST_DYLOAD_CUEST` variable.
+pub const LIB_NAME: &str = "CUEST";
+/// Library name for display, in panic messages.
+pub const LIB_NAME_SHOW: &str = "cuEST";
+/// Library name for linking.
+pub const LIB_NAME_LINK: &str = "cuest";
+
+#[cfg(feature = "dynamic_loading")]
+mod imp {
+    use super::super::MOD_NAME;
+    use super::{LIB_NAME, LIB_NAME_LINK, LIB_NAME_SHOW};
+    use libloading::Library;
+    use std::fmt::Debug;
+    use std::sync::OnceLock;
+
+    /// Symbols checked once, when the module's libraries load; all must
+    /// resolve.
+    const PROBES: &[&str] = &["cuestCreate"];
+    /// Panic text of the probe check.
+    const CONDITION: &str = "`cuestCreate` not found";
+
+    /// Loaded libraries, in candidate order; empty before the first lookup.
+    static LIBS: OnceLock<Vec<(Library, String)>> = OnceLock::new();
+
+    /// Candidate file names of the cuEST shared library.
+    fn lib_names() -> Vec<String> {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+        vec![
+            format!("{DLL_PREFIX}{LIB_NAME_LINK}{DLL_SUFFIX}"),
+            format!("{DLL_PREFIX}{LIB_NAME_LINK}{DLL_SUFFIX}.0"),
+        ]
+    }
+
+    /// Detect Python interpreter paths and return the corresponding lib
+    /// directories (cached).
+    static PYTHON_LIB_PATHS: OnceLock<Vec<String>> = OnceLock::new();
+
+    fn extract_base_from_python_bin(python_bin: &str) -> Option<String> {
+        let bin_path = std::path::Path::new(python_bin);
+        bin_path.parent()?.parent().map(|base| base.to_string_lossy().to_string())
+    }
+
+    fn push_python_base(base: &str, lib_paths: &mut Vec<String>) {
+        let lib_path = std::path::Path::new(base).join("lib");
+        if !lib_path.exists() {
+            return;
+        }
+        lib_paths.push(lib_path.to_string_lossy().to_string());
+
+        // NVIDIA pip wheels place the library at
+        // `lib/python3.*/{site,dist}-packages/nvidia/cuest/lib`.
+        if let Ok(entries) = std::fs::read_dir(&lib_path) {
+            for entry in entries.flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("python") {
+                    continue;
+                }
+                for site in ["site-packages", "dist-packages"] {
+                    let wheel_lib = entry.path().join(site).join("nvidia/cuest/lib");
+                    if wheel_lib.exists() {
+                        lib_paths.push(wheel_lib.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn detect_python_lib_paths() -> Vec<String> {
+        PYTHON_LIB_PATHS
+            .get_or_init(|| {
+                let mut lib_paths = vec![];
+
+                // 1. Check explicit environment variable first
+                if let Ok(python_path) = std::env::var("CUEST_PYTHON_PATH") {
+                    if let Some(base) = extract_base_from_python_bin(&python_path) {
+                        push_python_base(&base, &mut lib_paths);
+                    }
+                }
+
+                // 2. Check conda prefix, if it exists
+                if let Ok(conda_prefix) = std::env::var("CONDA_PREFIX") {
+                    push_python_base(&conda_prefix, &mut lib_paths);
+                }
+
+                // 3. Try to find python in PATH (first `python`, then
+                //    `python3`)
+                if let Ok(paths) = std::env::var("PATH") {
+                    for name in ["python", "python3"] {
+                        for path in paths.split(":") {
+                            let python_bin = format!("{path}/{name}");
+                            if std::path::Path::new(&python_bin).exists() {
+                                if let Some(base) = extract_base_from_python_bin(&python_bin) {
+                                    push_python_base(&base, &mut lib_paths);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                lib_paths.dedup();
+                lib_paths
+            })
+            .clone()
+    }
+
+    /// Candidates, in search order (see the module documentation).
+    fn candidates() -> Vec<String> {
+        let names = lib_names();
+        let mut candidates = vec![];
+
+        // 1. User-defined candidates via environment variables; entries may
+        //    be library paths or directories.
+        for env_var in [format!("CUEST_DYLOAD_{LIB_NAME}").as_str(), "CUEST_DYLOAD"] {
+            if let Ok(path) = std::env::var(env_var) {
+                for path in path.split(":").filter(|p| !p.is_empty()) {
+                    if std::path::Path::new(path).is_dir() {
+                        for name in &names {
+                            candidates.push(format!("{path}/{name}"));
+                        }
+                    } else {
+                        candidates.push(path.to_string());
+                    }
+                }
+            }
+        }
+
+        // 2. LD_LIBRARY_PATH style discovery
+        let mut dirs = vec![];
+        for env_var in [
+            "LD_LIBRARY_PATH",            // linux
+            "DYLD_LIBRARY_PATH",          // macos
+            "DYLD_FALLBACK_LIBRARY_PATH", // macos
+            "PATH",                       // windows
+        ] {
+            if let Ok(paths) = std::env::var(env_var) {
+                dirs.extend(paths.split(":").map(|path| path.to_string()));
+            }
+        }
+
+        // 3. Python interpreter path discovery (cached)
+        dirs.extend(detect_python_lib_paths());
+
+        // 4. Standard system candidates
+        dirs.extend(["/usr/lib".to_string(), "/usr/local/lib".to_string(), "/lib".to_string()]);
+
+        for dir in dirs {
+            for name in &names {
+                candidates.push(format!("{dir}/{name}"));
+            }
+        }
+
+        // Bare names, letting the dynamic loader search default locations
+        candidates.extend(names);
+        candidates
+    }
+
+    /// Load every candidate that loads. The probe symbols must resolve, or
+    /// loading fails here.
+    fn libs() -> &'static [(Library, String)] {
+        LIBS.get_or_init(|| {
+            let candidates = candidates();
+            let (mut libs, mut err_msg) = (Vec::new(), String::new());
+            for candidate in &candidates {
+                match unsafe { Library::new(candidate) } {
+                    Ok(lib) => libs.push((lib, candidate.to_string())),
+                    Err(e) => err_msg.push_str(&format!("Failed to load `{candidate}`: {e}\n")),
+                }
+            }
+            if libs.is_empty() {
+                panic_no_lib_found(&candidates, &err_msg);
+            }
+            if !probe_loaded(&libs) {
+                let found = libs.iter().map(|(_, path)| path.as_str()).collect::<Vec<_>>();
+                panic_condition_not_met(&found);
+            }
+            libs
+        })
+    }
+
+    /// Whether all probe symbols resolve across the loaded libraries.
+    fn probe_loaded(libs: &[(Library, String)]) -> bool {
+        type AnyFn = unsafe extern "C" fn();
+        PROBES.iter().all(|name| {
+            libs.iter().any(|(lib, _)| unsafe { lib.get::<AnyFn>(name.as_bytes()) }.is_ok())
+        })
+    }
+
+    /// Paths of the libraries loaded so far; empty before the first lookup.
+    pub fn loaded_library_paths() -> Vec<&'static str> {
+        LIBS.get()
+            .map(|libs| libs.iter().map(|(_, path)| path.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Resolve a function symbol; panics if no loaded library defines it.
+    pub fn lookup(name: &str) -> *mut () {
+        type AnyFn = unsafe extern "C" fn();
+        for (lib, _) in libs() {
+            if let Ok(sym) = unsafe { lib.get::<AnyFn>(name.as_bytes()) } {
+                return *sym as *mut ();
+            }
+        }
+        panic_missing_symbol(name)
+    }
+
+    /// Resolve any symbol to its address; `None` if no loaded library
+    /// defines it.
+    pub fn try_lookup_ptr(name: &str) -> Option<*mut core::ffi::c_void> {
+        for (lib, _) in libs() {
+            if let Ok(sym) = unsafe { lib.get::<*mut core::ffi::c_void>(name.as_bytes()) } {
+                return Some(*sym);
+            }
+        }
+        None
+    }
+
+    /// Resolve a data symbol; panics if no loaded library defines it. The
+    /// cuEST API has no data globals; kept for completeness.
+    pub fn lookup_ptr(name: &str) -> *mut core::ffi::c_void {
+        match try_lookup_ptr(name) {
+            Some(ptr) => ptr,
+            None => panic_missing_symbol(name),
+        }
+    }
+
+    fn panic_missing_symbol(name: &str) -> ! {
+        panic!(
+            r#"
+This happens in module `{MOD_NAME}`.
+Missing symbol `{name}` in {LIB_NAME_SHOW} (`{LIB_NAME_LINK}`).
+Loaded libraries: {:?}
+
+Please check
+- if the {LIB_NAME_SHOW} library in use provides this symbol (symbols differ between library versions; this build of `cuest-ffi` binds the API level selected by the `api-v0_2`/`api-v0_3` features).
+- if `CUEST_DYLOAD_CUEST` or `CUEST_DYLOAD` points to the intended library; the first library defining a symbol wins.
+- if `LD_LIBRARY_PATH` (linux) or `DYLD_LIBRARY_PATH` (macOS) or `PATH` (Windows) environment variable is set correctly.
+"#,
+            loaded_library_paths()
+        )
+    }
+
+    fn panic_no_lib_found<S: Debug>(candidates: &[S], err_msg: &str) -> ! {
+        panic!(
+            r#"
+This happens in module `{MOD_NAME}`.
+Unable to dynamically load the {LIB_NAME_SHOW} (`{LIB_NAME_LINK}`) shared library.
+Candidates: {candidates:#?}
+
+Please check
+- if dynamic loading is not desired, disable it in your `Cargo.toml` (by something like `--no-default-features --features static_linking,api-v0_3`).
+- use environment variable `CUEST_DYLOAD_CUEST` or `CUEST_DYLOAD` to specify the library path (entries may be library paths or directories).
+- if `lib{LIB_NAME_LINK}.so` (linux) or `lib{LIB_NAME_LINK}.dylib` (macOS) or `cuest.dll` (Windows) is installed on your system.
+- if `LD_LIBRARY_PATH` is set correctly.
+- python interpreter path discovery: if python is at `/path/bin/python`, the library is expected at `/path/lib/libcuest.so` or under the pip wheel layout `/path/lib/python3.*/site-packages/nvidia/cuest/lib/libcuest.so`.
+
+Error message(s):
+{err_msg}
+"#
+        )
+    }
+
+    fn panic_condition_not_met(found: &[&str]) -> ! {
+        panic!(
+            r#"
+This happens in module `{MOD_NAME}`.
+Library loaded but condition not met: {CONDITION}.
+Found libraries: {found:#?}
+
+Please check that the loaded library is a valid cuEST library.
+"#
+        )
+    }
+}
+
+#[cfg(feature = "dynamic_loading")]
+pub use imp::{loaded_library_paths, lookup, lookup_ptr, try_lookup_ptr};
+"###;
+
+const MOD_RS: &str = r##"//! Generated by `generate-ffi`; do not edit by hand.
+//!
+//! Raw FFI bindings to the cuEST C API, one-to-one with the C declarations.
+//! Items introduced after the base cuEST API carry
+//! `#[cfg(feature = "api-vX_Y")]` gates (cumulative `api-v0_2`/`api-v0_3`
+//! features); with feature `dynamic_loading` the shared library is loaded at
+//! runtime (search order documented on [`loader`]) and each symbol resolves
+//! lazily at its first call.
+
+/// Module path of this binding, for diagnostics.
+pub const MOD_NAME: &str = module_path!();
+
+mod ffi_content;
+pub use ffi_content::*;
+
+pub mod loader;
+pub use loader::{LIB_NAME, LIB_NAME_LINK, LIB_NAME_SHOW};
+
+#[cfg(feature = "dynamic_loading")]
+pub use loader::{loaded_library_paths, lookup, lookup_ptr, try_lookup_ptr};
+"##;
+
+// ## Main
+
+struct Content {
+    ffi_content: String,
+    loader: String,
+    mod_rs: String,
+}
+
+impl Content {
+    /// The generated files as `(file name, text)`, in a fixed order.
+    fn files(&self) -> [(&'static str, &str); 3] {
+        [
+            ("ffi_content.rs", &self.ffi_content),
+            ("loader.rs", &self.loader),
+            ("mod.rs", &self.mod_rs),
+        ]
+    }
+}
+
+fn generate() -> Result<(Content, String)> {
+    let mut parsed = Vec::new();
+    for (suffix, env_var) in VERSIONS {
+        let install_dir = std::env::var(env_var).unwrap_or_default();
+        if install_dir.is_empty() {
+            return Err(format!(
+                "Environment variable {env_var} must point to the cuEST {} installation \
+                 (containing include/cuest.h). Configured versions: {}",
+                suffix.replace('_', "."),
+                VERSIONS.iter().map(|(s, e)| format!("{s} ({e})")).collect::<Vec<_>>().join(", "),
+            )
+            .into());
+        }
+        parsed.push(parse_version(suffix, &install_dir)?);
+    }
+
+    let diff = diff_versions(&parsed)?;
+    let newest = parsed.last().expect("versions are non-empty");
+
+    let content = Content {
+        ffi_content: emit_ffi_content(newest, &diff)?,
+        loader: LOADER_RS.to_string(),
+        mod_rs: MOD_RS.to_string(),
+    };
+
+    let mut gated: HashMap<&str, usize> = HashMap::new();
+    for key in diff.gates.keys() {
+        *gated.entry(key.kind.as_str()).or_default() += 1;
+    }
+    let mut removed_counts: HashMap<&str, usize> = HashMap::new();
+    for (record, _) in &diff.removed {
+        *removed_counts.entry(record.key.kind.as_str()).or_default() += 1;
+    }
+    let fn_total = newest.records.iter().filter(|record| record.key.kind == ItemKind::Fn).count();
+    let mut switches: Vec<&str> = diff.switches.keys().map(|key| key.name.as_str()).collect();
+    switches.sort();
+    let summary_counts = |counts: &HashMap<&str, usize>| {
+        let mut entries: Vec<(String, usize)> =
+            counts.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        entries.sort();
+        let text = entries
+            .iter()
+            .map(|(kind, count)| format!("{kind}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if text.is_empty() {
+            "none".to_string()
+        } else {
+            text
+        }
+    };
+    let report = format!(
+        "versions: {}; items: {} (fn {fn_total}); gated on api features: {}; \
+         removed (gated to older api): {}; version switches: {switches:?}",
+        parsed.iter().map(|p| p.suffix.as_str()).collect::<Vec<_>>().join(", "),
+        newest.records.len(),
+        summary_counts(&gated),
+        summary_counts(&removed_counts),
+    );
+    Ok((content, report))
+}
+
+fn format_with_rustfmt(paths: &[PathBuf]) -> Result<()> {
+    let status = Command::new("rustfmt").arg("--edition").arg("2021").args(paths).status()?;
+    if !status.success() {
+        return Err("rustfmt failed".into());
+    }
+    Ok(())
+}
+
+/// Write the generated files into `dir` (recreated) and rustfmt them.
+fn write_module_dir(dir: &Path, content: &Content) -> Result<Vec<PathBuf>> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir)?;
+    let mut paths = Vec::new();
+    for (name, text) in content.files() {
+        let path = dir.join(name);
+        fs::write(&path, text)?;
+        paths.push(path);
+    }
+    format_with_rustfmt(&paths)?;
+    Ok(paths)
+}
+
+fn main() {
+    let check = std::env::args().skip(1).any(|arg| arg == "--check");
+    let result = generate().and_then(|(content, report)| {
+        let module_dir = module_dir()?;
+        if check {
+            let dir = check_dir();
+            write_module_dir(&dir, &content)?;
+            let mut drifted = Vec::new();
+            for (name, _) in content.files() {
+                let committed = fs::read_to_string(module_dir.join(name))
+                    .map_err(|_| format!("missing committed file src/ffi/{name}"))?;
+                let fresh = fs::read_to_string(dir.join(name))?;
+                if committed != fresh {
+                    drifted.push(name);
+                }
+            }
+            println!("check: {report}");
+            if drifted.is_empty() {
+                println!("check: all generated files match the committed output");
+                Ok(())
+            } else {
+                Err(format!("check: DRIFTED files (regenerate and commit): {drifted:?}").into())
+            }
+        } else {
+            // Overwrite only the committed module, never an arbitrary
+            // directory.
+            if !module_dir.join("mod.rs").is_file() {
+                return Err(format!(
+                    "refusing to generate into {}: no committed `mod.rs` found",
+                    module_dir.display()
+                )
+                .into());
+            }
+            let paths = write_module_dir(&module_dir, &content)?;
+            println!("Generated ({report}):");
+            for path in &paths {
+                println!("  - {}", path.display());
+            }
+            Ok(())
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("error: {error}");
+        std::process::exit(2);
+    }
+}
