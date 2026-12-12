@@ -40,7 +40,7 @@ When adding a cuEST version (say v0.4.0):
 1. Add a row to `VERSIONS` in `tools/generate-ffi/src/main.rs` and a
    cumulative feature `api-v0_4 = ["api-v0_3"]` to both crate manifests.
 2. Re-run the tool (above) and resolve any non-additive diff it reports.
-3. Update the version canary (`test_version_macros`) and the API-surface gate
+3. Update the version canary (`cpu_version_macros`) and the API-surface gate
    (`cpu_api_surface_gate`) in `cuest-ffi/src/status.rs`, the new status
    codes in `status_to_str`, and the readme badges/tables in both crates.
 4. Check the upstream release notes for behavioral changes (changed numerical

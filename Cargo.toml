@@ -18,7 +18,7 @@ categories = ["science"]
 license = "Apache-2.0"
 
 [workspace.dependencies]
-# default-features = false: the loading mode (dynamic_loading) must be selected
-# exclusively through the `cuest-cudarc` crate's features. Otherwise cuest-ffi's
-# own defaults are always unified in and cannot be disabled by the safe crate.
+# default-features = false: the API version and the loading mode are selected
+# through the `cuest-cudarc` crate's features. Otherwise cuest-ffi's own
+# defaults are always unified in and cannot be disabled by the safe crate.
 cuest-ffi = { path = "cuest-ffi", version = "0.2.0", default-features = false }
