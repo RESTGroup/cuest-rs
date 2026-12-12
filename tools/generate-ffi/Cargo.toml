@@ -1,0 +1,16 @@
+[package]
+name = "generate-ffi"
+version = "0.0.0"
+publish = false
+description = "Offline bindings generator for cuest-ffi (not published)"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+# Pinned exactly: the committed generated output must be reproducible.
+bindgen = "=0.73.2"
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

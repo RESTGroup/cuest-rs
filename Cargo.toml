@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "cuest-ffi",
     "cuest-cudarc",
+    "tools/generate-ffi",
 ]
 
 [workspace.package]
