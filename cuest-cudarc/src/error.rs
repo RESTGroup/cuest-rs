@@ -25,12 +25,6 @@ pub enum CuestError {
     /// An error originating in this wrapper: invalid arguments (sizes,
     /// mismatched streams, unknown enum values), parse failures, etc.
     Rust(String),
-    /// The loaded cuEST library version does not match the C API these
-    /// bindings were generated from.
-    ///
-    /// `needed` is the (major, minor, patch) version of the bindings, `found`
-    /// the version reported by the loaded library.
-    UnsupportedVersion { needed: (u32, u32, u32), found: (u32, u32, u32) },
 }
 
 impl fmt::Display for CuestError {
@@ -46,11 +40,6 @@ impl fmt::Display for CuestError {
             },
             CuestError::Cuda(err) => write!(f, "cudarc error: {err}"),
             CuestError::Rust(msg) => write!(f, "{msg}"),
-            CuestError::UnsupportedVersion { needed, found } => write!(
-                f,
-                "these bindings require cuEST {}.{}.{}, but the loaded library is {}.{}.{}",
-                needed.0, needed.1, needed.2, found.0, found.1, found.2
-            ),
         }
     }
 }
@@ -104,11 +93,6 @@ mod tests {
             context: "cuestAOBasisCreate",
         };
         assert_eq!(err.to_string(), "cuestAOBasisCreate failed: invalid argument (cuEST status 3)");
-        let err = CuestError::UnsupportedVersion { needed: (0, 2, 2), found: (0, 3, 0) };
-        assert_eq!(
-            err.to_string(),
-            "these bindings require cuEST 0.2.2, but the loaded library is 0.3.0"
-        );
         assert!(std::error::Error::source(&err).is_none());
     }
 }

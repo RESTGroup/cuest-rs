@@ -186,10 +186,11 @@ impl CuestContext {
                 return Err(err);
             },
         };
-        let needed = (ffi::CUEST_VER_MAJOR, ffi::CUEST_VER_MINOR, ffi::CUEST_VER_PATCH);
-        if (version.0, version.1) != (needed.0, needed.1) {
-            let _ = unsafe { ffi::cuestDestroy(handle) };
-            return Err(CuestError::UnsupportedVersion { needed, found: version });
+        let bound = (ffi::CUEST_VER_MAJOR, ffi::CUEST_VER_MINOR, ffi::CUEST_VER_PATCH);
+        if (version.0, version.1) != (bound.0, bound.1) {
+            // Mismatch is accepted with a warning (once per process); use
+            // [`CuestContext::version`] for programmatic checks.
+            warn_version_mismatch(bound, version);
         }
 
         Ok(Self {
@@ -285,6 +286,24 @@ fn query_version(handle: ffi::cuestHandle_t) -> Result<(u32, u32, u32), CuestErr
     status_check(unsafe { ffi::cuestGetMinorVersion(handle, &mut minor) }, "cuestGetMinorVersion")?;
     status_check(unsafe { ffi::cuestGetPatchVersion(handle, &mut patch) }, "cuestGetPatchVersion")?;
     Ok((major, minor, patch))
+}
+
+/// Print the library/bindings version mismatch to stderr, once per process.
+fn warn_version_mismatch(bound: (u32, u32, u32), found: (u32, u32, u32)) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        let note = if (found.0, found.1) < (bound.0, bound.1) {
+            "the loaded library is older than the bindings; calls introduced by newer \
+             APIs will fail at their first call"
+        } else {
+            "the loaded library is newer than the bindings; the bound API surface is used"
+        };
+        eprintln!(
+            "[cuest-cudarc] warning: cuEST library version {}.{}.{} differs from the \
+             bound API version {}.{}.{} ({}); continuing.",
+            found.0, found.1, found.2, bound.0, bound.1, bound.2, note,
+        );
+    });
 }
 
 fn cstr_from_path(path: &Path) -> Result<CString, CuestError> {

@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.0 -- unreleased
+
+Breaking:
+
+- `CuestError::UnsupportedVersion` is removed: `CuestContext::new` now
+  accepts a library whose `(major, minor)` version differs from the bound
+  API, printing a warning to stderr once per process. Use
+  `CuestContext::version` for programmatic checks. Calls introduced by a
+  newer API than the loaded library fail at their first call (missing
+  symbol).
+
+Enhancement:
+
+- Forward the API-version features (`api-v0_2` base cuEST v0.2.2, `api-v0_3`
+  default cuEST v0.3.0) and the loading-mode features (`dynamic_loading`,
+  `static_linking`, default `fallback_dynamic_loading`) to `cuest-ffi`.
+
 ## v0.1.0 -- 2026-10-09
 
 Initial release of `cuest-cudarc`, the safe cuEST wrapper.

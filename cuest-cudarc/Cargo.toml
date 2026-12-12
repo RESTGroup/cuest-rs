@@ -4,7 +4,7 @@ description = "Safe Rust wrapper for cuEST built on cudarc"
 readme = "readme.md"
 
 rust-version.workspace = true
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -27,12 +27,17 @@ cudarc = { version = "0.19", default-features = false, features = [
 toml = { version = "1.1" }
 
 [features]
-default = ["dynamic_loading"]
+default = ["api-v0_3", "fallback_dynamic_loading"]
 
-# Dynamic library loading support (default); forward to `cuest-ffi`.
-# Disabling this feature (with `--no-default-features`) selects static linking.
+# API versions of original cuEST (cumulative); forwarded to `cuest-ffi`.
+api-v0_2 = ["cuest-ffi/api-v0_2"]
+api-v0_3 = ["api-v0_2", "cuest-ffi/api-v0_3"]
+
+# Loading modes; forwarded to `cuest-ffi`.
 dynamic_loading = ["cuest-ffi/dynamic_loading"]
+static_linking = ["cuest-ffi/static_linking"]
+fallback_dynamic_loading = ["cuest-ffi/fallback_dynamic_loading"]
 
 [package.metadata.docs.rs]
-features = ["dynamic_loading"]
+features = ["api-v0_3"]
 rustdoc-args = ["--cfg", "docsrs"]
