@@ -55,7 +55,6 @@ use quote::{quote, ToTokens};
 use syn::{Attribute, ForeignItem, ForeignItemFn, Item, Visibility};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-type Key = (String, String);
 
 // ## Version table
 
@@ -185,6 +184,39 @@ fn item_kind(item: &Item) -> &'static str {
 
 // ## Records
 
+/// Kind of a bound item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ItemKind {
+    Const,
+    Fn,
+    Struct,
+    Type,
+}
+
+impl ItemKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Const => "const",
+            ItemKind::Fn => "fn",
+            ItemKind::Struct => "struct",
+            ItemKind::Type => "type",
+        }
+    }
+}
+
+/// Identity of a bound item; orders by kind, then name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Key {
+    kind: ItemKind,
+    name: String,
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} `{}`", self.kind.as_str(), self.name)
+    }
+}
+
 /// One top-level item (or one extern-block function) of one version. Docs
 /// are kept apart from the payload so that doc-only header edits do not look
 /// like API changes; `payload` is the whitespace-normalized token string of
@@ -217,43 +249,37 @@ fn normalized_tokens(tokens: &TokenStream) -> String {
     tokens.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whitespace-normalized token string of the item with its attributes
-/// cleared (the attributes are compared separately).
-fn payload_of(item: &mut Item) -> String {
-    match item {
-        Item::Const(item) => item.attrs.clear(),
-        Item::Type(item) => item.attrs.clear(),
-        Item::Struct(item) => item.attrs.clear(),
-        _ => unreachable!("payload_of: only const/type/struct items are handled"),
-    }
-    normalized_tokens(&item.to_token_stream())
+/// Record of a const/type/struct item: split off the doc comments, then take
+/// the payload with the attributes cleared (they are compared separately).
+macro_rules! plain_record {
+    ($kind:ident, $item:expr) => {{
+        let item = $item;
+        let (docs, attrs) = split_attrs(&item.attrs);
+        item.attrs.clear();
+        let payload = normalized_tokens(&item.to_token_stream());
+        Record {
+            key: Key { kind: ItemKind::$kind, name: item.ident.to_string() },
+            docs,
+            attrs,
+            payload,
+            fn_parts: None,
+        }
+    }};
 }
 
 fn record_from_item(item: Item) -> Result<Record> {
     let mut item = item;
-    let kind = item_kind(&item).to_string();
-    let name = match &item {
-        Item::Const(item) => item.ident.to_string(),
-        Item::Type(item) => item.ident.to_string(),
-        Item::Struct(item) => item.ident.to_string(),
+    let record = match &mut item {
+        Item::Const(item) => plain_record!(Const, item),
+        Item::Type(item) => plain_record!(Type, item),
+        Item::Struct(item) => plain_record!(Struct, item),
         other => {
             return Err(
                 format!("unhandled item kind `{}` in record_from_item", item_kind(other)).into()
             )
         },
     };
-    let (docs, attrs) = match &mut item {
-        Item::Const(item) => split_attrs(&item.attrs),
-        Item::Type(item) => split_attrs(&item.attrs),
-        Item::Struct(item) => split_attrs(&item.attrs),
-        other => {
-            return Err(
-                format!("unhandled item kind `{}` in record_from_item", item_kind(other)).into()
-            )
-        },
-    };
-    let payload = payload_of(&mut item);
-    Ok(Record { key: (kind, name), docs, attrs, payload, fn_parts: None })
+    Ok(record)
 }
 
 fn record_from_foreign_fn(func: ForeignItemFn) -> Result<Record> {
@@ -283,7 +309,7 @@ fn record_from_foreign_fn(func: ForeignItemFn) -> Result<Record> {
         });
     }
     Ok(Record {
-        key: ("fn".to_string(), sig.ident.to_string()),
+        key: Key { kind: ItemKind::Fn, name: sig.ident.to_string() },
         docs,
         attrs,
         payload,
@@ -385,36 +411,32 @@ fn parse_version(suffix: &str, install_dir: &str) -> Result<ParsedVersion> {
 
 // ## Cross-version diff
 
-fn normalized(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Per-key result of the cross-version API diff.
+struct VersionDiff {
+    /// Version-constant keys -> `(older, newer, feature of the newer version)`.
+    switches: HashMap<Key, (Record, Record, String)>,
+    /// Keys introduced after the base version -> their
+    /// `#[cfg(feature = "api-vX_Y")]` attribute.
+    gates: HashMap<Key, TokenStream>,
+    /// Records only present in an older version (e.g. v0.3.0 replacing
+    /// reserved `CUEST_*_NONE = 0` placeholders by real attributes), sorted
+    /// by key, each with the `#[cfg(all(feature = "api-vX_Y", not(feature =
+    /// "api-vX+1_Y")))]` attribute that keeps it visible only when binding
+    /// the older API.
+    removed: Vec<(Record, TokenStream)>,
 }
 
 /// Verify that the API diff is either additive or consists of removals, and
-/// compute per-key gates.
-///
-/// Returns `(switches, gates, removed)`:
-/// - `switches`: version-constant keys -> `(base, newest, feature)`;
-/// - `gates`: keys introduced after the base version -> their `#[cfg(feature =
-///   "api-vX_Y")]` attribute;
-/// - `removed`: records only present in an older version (e.g. v0.3.0 replacing
-///   reserved `CUEST_*_NONE = 0` placeholders by real attributes) with their
-///   `#[cfg(all(feature = "api-vX_Y", not(feature = "api-vX+1_Y")))]`
-///   attribute, which keeps them visible only when binding the older API.
+/// compute the per-key gates (see [`VersionDiff`]).
 ///
 /// A changed signature/field/value on a common item, or an item that is
 /// removed and later re-added, still aborts.
-fn diff_versions(
-    parsed: &[ParsedVersion],
-) -> Result<(
-    HashMap<Key, (Record, Record, String)>,
-    HashMap<Key, TokenStream>,
-    Vec<(Record, TokenStream)>,
-)> {
+fn diff_versions(parsed: &[ParsedVersion]) -> Result<VersionDiff> {
     let (mut switches, mut gates, mut removed) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut base_keys: std::collections::HashSet<Key> =
         parsed[0].records.iter().map(|record| record.key.clone()).collect();
     for (index, newer) in parsed.iter().enumerate().skip(1) {
-        let feature = feature_of(&VERSIONS[index].0);
+        let feature = feature_of(VERSIONS[index].0);
         let newer_keys: std::collections::HashSet<Key> =
             newer.records.iter().map(|record| record.key.clone()).collect();
         let older_records: HashMap<Key, Record> = parsed[index - 1]
@@ -434,13 +456,13 @@ fn diff_versions(
         for key in &removed_here {
             if gates.contains_key(*key) {
                 return Err(format!(
-                    "Item {} `{}` is removed in {} after being introduced earlier; \
+                    "Item {key} is removed in {} after being introduced earlier; \
                      removal-then-re-addition is not supported by the gate scheme.",
-                    key.0, key.1, VERSIONS[index].0
+                    VERSIONS[index].0
                 )
                 .into());
             }
-            let base_feature = feature_of(&VERSIONS[index - 1].0);
+            let base_feature = feature_of(VERSIONS[index - 1].0);
             let gate = quote!(#[cfg(all(feature = #base_feature, not(feature = #feature)))]);
             removed.insert((*key).clone(), (older_records[*key].clone(), gate));
         }
@@ -448,9 +470,9 @@ fn diff_versions(
         for key in &introduced {
             if removed.contains_key(*key) {
                 return Err(format!(
-                    "Item {} `{}` re-appears in {} after being removed; \
+                    "Item {key} re-appears in {} after being removed; \
                      removal-then-re-addition is not supported by the gate scheme.",
-                    key.0, key.1, VERSIONS[index].0
+                    VERSIONS[index].0
                 )
                 .into());
             }
@@ -460,23 +482,21 @@ fn diff_versions(
         for key in newer_keys.intersection(&base_keys) {
             let older = &older_records[key];
             let newest = &newer_records[key];
-            if normalized(&newest.payload) == normalized(&older.payload)
+            if newest.payload == older.payload
                 && attrs_text(&newest.attrs) == attrs_text(&older.attrs)
             {
                 continue;
             }
-            if key.0 == "const" && VERSION_CONST_NAMES.contains(&key.1.as_str()) {
+            if key.kind == ItemKind::Const && VERSION_CONST_NAMES.contains(&key.name.as_str()) {
                 switches.insert(key.clone(), (older.clone(), newest.clone(), feature.clone()));
                 continue;
             }
             return Err(format!(
-                "Non-additive API change in {} `{}` between {} and {}:\n  older: {}\n  newer: {}",
-                key.0,
-                key.1,
+                "Non-additive API change in {key} between {} and {}:\n  older: {}\n  newer: {}",
                 VERSIONS[index - 1].0,
                 VERSIONS[index].0,
-                normalized(&older.payload),
-                normalized(&newest.payload),
+                older.payload,
+                newest.payload,
             )
             .into());
         }
@@ -485,7 +505,7 @@ fn diff_versions(
     }
     let mut removed: Vec<(Record, TokenStream)> = removed.into_values().collect();
     removed.sort_by(|left, right| left.0.key.cmp(&right.0.key));
-    Ok((switches, gates, removed))
+    Ok(VersionDiff { switches, gates, removed })
 }
 
 fn attrs_text(attrs: &[Attribute]) -> String {
@@ -547,7 +567,7 @@ fn emit_switch(base: &Record, newest: &Record, feature: &str) -> TokenStream {
 /// Emit one `unsafe fn` wrapper (lazy lookup / linked symbol).
 fn emit_adapter(record: &Record, gate: Option<&TokenStream>) -> Result<TokenStream> {
     let Some(parts) = &record.fn_parts else {
-        return Err(format!("record {} is not a function", record.key.1).into());
+        return Err(format!("record {} is not a function", record.key.name).into());
     };
     let FnParts { vis, ident, inputs, output, args } = parts;
     let docs = &record.docs;
@@ -578,21 +598,16 @@ fn emit_adapter(record: &Record, gate: Option<&TokenStream>) -> Result<TokenStre
     })
 }
 
-fn emit_ffi_content(
-    newest: &ParsedVersion,
-    switches: &HashMap<Key, (Record, Record, String)>,
-    gates: &HashMap<Key, TokenStream>,
-    removed: &[(Record, TokenStream)],
-) -> Result<String> {
+fn emit_ffi_content(newest: &ParsedVersion, diff: &VersionDiff) -> Result<String> {
     let mut out = String::from(FFI_CONTENT_HEADER);
     out.push_str(&newest.banner);
     out.push_str("\n\n");
     for record in &newest.records {
-        let gate = gates.get(&record.key);
-        let tokens = match record.key.0.as_str() {
-            "fn" => emit_adapter(record, gate)?,
+        let gate = diff.gates.get(&record.key);
+        let tokens = match record.key.kind {
+            ItemKind::Fn => emit_adapter(record, gate)?,
             _ => {
-                if let Some((base, newest, feature)) = switches.get(&record.key) {
+                if let Some((base, newest, feature)) = diff.switches.get(&record.key) {
                     emit_switch(base, newest, feature)
                 } else {
                     emit_item(record, gate)
@@ -604,10 +619,10 @@ fn emit_ffi_content(
     }
     // Records removed by newer API versions (e.g. reserved `..._NONE = 0`
     // placeholders replaced by real attributes), gated to the older API.
-    if !removed.is_empty() {
+    if !diff.removed.is_empty() {
         out.push_str("// Items of the base API that were removed by a newer API version\n");
         out.push_str("// (they exist only when binding that older API level).\n\n");
-        for (record, gate) in removed {
+        for (record, gate) in &diff.removed {
             let tokens = emit_item(record, Some(gate));
             out.push_str(&tokens.to_string());
             out.push('\n');
@@ -957,6 +972,17 @@ struct Content {
     mod_rs: String,
 }
 
+impl Content {
+    /// The generated files as `(file name, text)`, in a fixed order.
+    fn files(&self) -> [(&'static str, &str); 3] {
+        [
+            ("ffi_content.rs", &self.ffi_content),
+            ("loader.rs", &self.loader),
+            ("mod.rs", &self.mod_rs),
+        ]
+    }
+}
+
 fn generate() -> Result<(Content, String)> {
     let mut parsed = Vec::new();
     for (suffix, env_var) in VERSIONS {
@@ -973,25 +999,25 @@ fn generate() -> Result<(Content, String)> {
         parsed.push(parse_version(suffix, &install_dir)?);
     }
 
-    let (switches, gates, removed) = diff_versions(&parsed)?;
+    let diff = diff_versions(&parsed)?;
     let newest = parsed.last().expect("versions are non-empty");
 
     let content = Content {
-        ffi_content: emit_ffi_content(newest, &switches, &gates, &removed)?,
+        ffi_content: emit_ffi_content(newest, &diff)?,
         loader: LOADER_RS.to_string(),
         mod_rs: MOD_RS.to_string(),
     };
 
     let mut gated: HashMap<&str, usize> = HashMap::new();
-    for key in gates.keys() {
-        *gated.entry(key.0.as_str()).or_default() += 1;
+    for key in diff.gates.keys() {
+        *gated.entry(key.kind.as_str()).or_default() += 1;
     }
     let mut removed_counts: HashMap<&str, usize> = HashMap::new();
-    for (record, _) in &removed {
-        *removed_counts.entry(record.key.0.as_str()).or_default() += 1;
+    for (record, _) in &diff.removed {
+        *removed_counts.entry(record.key.kind.as_str()).or_default() += 1;
     }
-    let fn_total = newest.records.iter().filter(|record| record.key.0 == "fn").count();
-    let mut switches: Vec<&String> = switches.keys().map(|key| &key.1).collect();
+    let fn_total = newest.records.iter().filter(|record| record.key.kind == ItemKind::Fn).count();
+    let mut switches: Vec<&str> = diff.switches.keys().map(|key| key.name.as_str()).collect();
     switches.sort();
     let summary_counts = |counts: &HashMap<&str, usize>| {
         let mut entries: Vec<(String, usize)> =
@@ -1019,7 +1045,7 @@ fn generate() -> Result<(Content, String)> {
     Ok((content, report))
 }
 
-fn format_with_rustfmt(paths: &[&Path]) -> Result<()> {
+fn format_with_rustfmt(paths: &[PathBuf]) -> Result<()> {
     let status = Command::new("rustfmt").arg("--edition").arg("2021").args(paths).status()?;
     if !status.success() {
         return Err("rustfmt failed".into());
@@ -1027,20 +1053,17 @@ fn format_with_rustfmt(paths: &[&Path]) -> Result<()> {
     Ok(())
 }
 
-fn write_module_dir(content: &Content) -> Result<Vec<PathBuf>> {
-    let dir = module_dir();
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+/// Write the generated files into `dir` (recreated) and rustfmt them.
+fn write_module_dir(dir: &Path, content: &Content) -> Result<Vec<PathBuf>> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir)?;
     let mut paths = Vec::new();
-    for (name, text) in [
-        ("ffi_content.rs", &content.ffi_content),
-        ("loader.rs", &content.loader),
-        ("mod.rs", &content.mod_rs),
-    ] {
+    for (name, text) in content.files() {
         let path = dir.join(name);
         fs::write(&path, text)?;
         paths.push(path);
     }
+    format_with_rustfmt(&paths)?;
     Ok(paths)
 }
 
@@ -1049,26 +1072,12 @@ fn main() {
     let result = generate().and_then(|(content, report)| {
         if check {
             let dir = check_dir();
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir)?;
-            let mut paths = Vec::new();
-            for (name, text) in [
-                ("ffi_content.rs", &content.ffi_content),
-                ("loader.rs", &content.loader),
-                ("mod.rs", &content.mod_rs),
-            ] {
-                let path = dir.join(name);
-                fs::write(&path, text)?;
-                paths.push(path);
-            }
-            let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
-            format_with_rustfmt(&path_refs)?;
+            write_module_dir(&dir, &content)?;
             let mut drifted = Vec::new();
-            for name in ["ffi_content.rs", "loader.rs", "mod.rs"] {
+            for (name, _) in content.files() {
                 let committed = fs::read_to_string(module_dir().join(name))
                     .map_err(|_| format!("missing committed file src/ffi/{name}"))?;
-                let fresh = fs::read_to_string(dir.join(name))?;
-                if committed != fresh {
+                if committed != fs::read_to_string(dir.join(name))? {
                     drifted.push(name);
                 }
             }
@@ -1080,9 +1089,7 @@ fn main() {
                 Err(format!("check: DRIFTED files (regenerate and commit): {drifted:?}").into())
             }
         } else {
-            let paths = write_module_dir(&content)?;
-            let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
-            format_with_rustfmt(&path_refs)?;
+            let paths = write_module_dir(&module_dir(), &content)?;
             println!("Generated ({report}):");
             for path in &paths {
                 println!("  - {}", path.display());
