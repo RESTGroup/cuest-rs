@@ -28,18 +28,20 @@ Run from the repository root:
 ```bash
 CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
 CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
-    cargo run --manifest-path bindings_generator/Cargo.toml
+    cargo run --locked --manifest-path bindings_generator/Cargo.toml
 ```
 
 The tool has its own manifest (`bindings_generator/Cargo.toml`): use
 `--manifest-path bindings_generator/Cargo.toml` for `cargo fmt`/`cargo clippy`
 too (CI does; `cargo fmt --all` at the root no longer covers it).
 
-Requirements: a Rust toolchain with `libclang` available (as for bindgen);
-the tool pins its bindgen version exactly (`=0.73.2`) so the committed output
-stays reproducible. `-- --check` regenerates into a temporary directory and
-fails on drift between the committed files and a fresh run (run it after any
-change to the tool; GitHub CI cannot, since the headers are proprietary).
+Requirements: a Rust toolchain with `libclang` available (as for bindgen).
+The tool's `Cargo.lock` is tracked and bindgen is pinned exactly (`=0.73.2`),
+so the committed output stays reproducible; pass `--locked`, and commit the
+lockfile whenever the tool's dependencies change. `-- --check` regenerates
+into a temporary directory and fails on drift between the committed files
+and a fresh run (run it after any change to the tool; GitHub CI cannot, since
+the headers are proprietary).
 
 ## Version bumps
 

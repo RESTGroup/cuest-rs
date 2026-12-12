@@ -35,7 +35,7 @@ jobs:
       - name: Install clippy
         run: rustup component add clippy
       - name: clippy (generate-ffi tool)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: bindings_generator
 
   clippy-matrix:
