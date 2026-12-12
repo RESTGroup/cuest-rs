@@ -27,8 +27,9 @@ Breaking:
 
 Internal:
 
-- The generator moves to the workspace-internal `generate-ffi` tool (bindgen
-  as a library + syn/quote post-processing; the python script is removed).
+- The generator moves to the `generate-ffi` tool under `tools/`, outside the
+  cargo workspace (bindgen as a library + syn/quote post-processing; the
+  python script is removed).
   It diffs all configured header installs, gates additions/removals, and
   supports `-- --check` drift verification against the committed files.
 - `status_to_str` maps the cuEST v0.3.0 status codes

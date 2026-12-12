@@ -1,12 +1,14 @@
+# Standalone crate outside the cargo workspace (see the root `exclude`), so
+# nothing is inherited from the workspace package.
 [package]
 name = "generate-ffi"
-version = "0.0.0"
+version = "0.1.0"
 publish = false
 description = "Offline bindings generator for cuest-ffi (not published)"
-edition.workspace = true
-rust-version.workspace = true
-repository.workspace = true
-license.workspace = true
+edition = "2021"
+rust-version = "1.82"
+repository = "https://github.com/RESTGroup/cuest-rs"
+license = "Apache-2.0"
 
 [dependencies]
 # Pinned exactly: the committed generated output must be reproducible.

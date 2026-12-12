@@ -32,12 +32,13 @@
 //!   order, probe symbol, panic texts).
 //! - `mod.rs`: module glue (`MOD_NAME`, child modules, re-exports).
 //!
-//! Usage (both header installations required; headers are proprietary NVIDIA
-//! software and are not vendored):
+//! Usage, from the repository root (both header installations required;
+//! headers are proprietary NVIDIA software and are not vendored):
 //!
 //! ```bash
 //! CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
-//! CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 cargo run -p generate-ffi
+//! CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
+//!     cargo run --manifest-path tools/generate-ffi/Cargo.toml
 //! ```
 //!
 //! `-- --check` regenerates into a temporary directory and compares against

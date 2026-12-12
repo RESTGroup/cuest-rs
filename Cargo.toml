@@ -3,8 +3,10 @@ resolver = "2"
 members = [
     "cuest-ffi",
     "cuest-cudarc",
-    "tools/generate-ffi",
 ]
+# The offline bindings generator builds outside the workspace: its build
+# dependencies (bindgen, syn) stay out of the crates' dependency graph.
+exclude = ["tools/generate-ffi"]
 
 [workspace.package]
 edition = "2021"

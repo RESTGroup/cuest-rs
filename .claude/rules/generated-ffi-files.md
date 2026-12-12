@@ -12,7 +12,8 @@ Hand-written files that may be edited: `cuest-ffi/src/lib.rs`,
 ## Regeneration
 
 The bindings are generated from the cuEST public C headers by the
-workspace-internal `generate-ffi` tool (bindgen as a library + syn/quote
+`generate-ffi` tool under `tools/` (excluded from the cargo workspace: it
+is built, formatted and linted on its own; bindgen as a library + syn/quote
 post-processing); headers are **not** vendored in this repository
 (proprietary NVIDIA software). Bindings for **several cuEST API versions**
 live in one module with cumulative cargo features (`api-v0_2` base,
@@ -22,10 +23,17 @@ real attributes) are kept gated to the older API; version constants
 (`CUEST_VERSION`, `CUEST_VER_*`) switch by cfg; any other common-item change
 aborts the generation.
 
+Run from the repository root:
+
 ```bash
 CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
-CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 cargo run -p generate-ffi
+CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
+    cargo run --manifest-path tools/generate-ffi/Cargo.toml
 ```
+
+The tool has its own manifest (`tools/generate-ffi/Cargo.toml`): use
+`--manifest-path tools/generate-ffi/Cargo.toml` for `cargo fmt`/`cargo clippy`
+too (CI does; `cargo fmt --all` at the root no longer covers it).
 
 Requirements: a Rust toolchain with `libclang` available (as for bindgen);
 the tool pins its bindgen version exactly (`=0.73.2`) so the committed output
