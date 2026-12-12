@@ -38,7 +38,7 @@ pub const LIB_NAME_SHOW: &str = "cuEST";
 pub const LIB_NAME_LINK: &str = "cuest";
 
 #[cfg(feature = "dynamic_loading")]
-pub mod imp {
+mod imp {
     use super::super::MOD_NAME;
     use super::{LIB_NAME, LIB_NAME_LINK, LIB_NAME_SHOW};
     use libloading::Library;

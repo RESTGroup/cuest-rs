@@ -4,8 +4,8 @@
 //! Items introduced after the base cuEST API carry
 //! `#[cfg(feature = "api-vX_Y")]` gates (cumulative `api-v0_2`/`api-v0_3`
 //! features); with feature `dynamic_loading` the shared library is loaded at
-//! runtime (search order documented on [`loader`] and in the crate readme)
-//! and each symbol resolves lazily at its first call.
+//! runtime (search order documented on [`loader`]) and each symbol resolves
+//! lazily at its first call.
 
 /// Module path of this binding, for diagnostics.
 pub const MOD_NAME: &str = module_path!();
@@ -13,7 +13,7 @@ pub const MOD_NAME: &str = module_path!();
 mod ffi_content;
 pub use ffi_content::*;
 
-mod loader;
+pub mod loader;
 pub use loader::{LIB_NAME, LIB_NAME_LINK, LIB_NAME_SHOW};
 
 #[cfg(feature = "dynamic_loading")]

@@ -44,8 +44,9 @@ The API version and the loading mode are selected independently:
   at runtime via `libloading`. Set the `CUEST_DYLOAD` environment variable to
   the shared library path, or let the crate search standard locations
   (`LD_LIBRARY_PATH`, conda/python environments including the `nvidia-cuest`
-  pip wheel layout, system directories). See the `ffi` module documentation
-  for the full search order. Symbols resolve lazily per function: a missing
+  pip wheel layout, system directories). See the `ffi::loader` module
+  documentation for the full search order. Symbols resolve lazily per
+  function: a missing
   symbol panics at the first call of that function.
 - **Static linking** (`static_linking`): links `libcuest` at build time. Set
   `CUEST_LIB_DIR` to the cuEST installation prefix if it is not in a standard
