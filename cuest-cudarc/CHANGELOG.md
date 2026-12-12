@@ -10,6 +10,9 @@ Breaking:
   `CuestContext::version` for programmatic checks. Calls introduced by a
   newer API than the loaded library fail at their first call (missing
   symbol).
+- `rust-version` is raised from 1.82 to 1.88 for this crate (`cuest-ffi`
+  stays at 1.82): cudarc 0.19 depends on `libloading 0.9`, which requires
+  rustc 1.88, so the previous value was not buildable.
 
 Enhancement:
 
