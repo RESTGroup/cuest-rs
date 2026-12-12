@@ -109,9 +109,10 @@ point). cuEST documents no further thread-safety guarantees.
 ## Testing
 
 Tests are split by name. The pure-Rust unit tests are `cpu_*` — no GPU and no
-cuEST library needed — and are what CI runs (`cargo test --workspace cpu`). The
-end-to-end tests are `gpu_*` and `#[ignore]`d; they need a GPU plus a local
-cuEST installation:
+cuEST library needed — and are what CI runs on stable across the feature
+matrix (locally, `cargo test --workspace cpu` runs them all). The end-to-end
+tests are `gpu_*` and `#[ignore]`d; they need a GPU plus a local cuEST
+installation:
 
 ```bash
 CUEST_DYLOAD=/path/to/libcuest.so LD_LIBRARY_PATH=/usr/local/cuda/lib64 \

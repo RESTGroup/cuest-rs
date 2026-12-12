@@ -59,14 +59,17 @@ fn gpu_handle_settings_and_queries() {
     // differ from the bound API version when `CUEST_DYLOAD` points at a
     // library of another (major, minor); context creation only warns then.
     use cuest_cudarc::cuest_ffi::ffi;
+    let handle = context.raw_handle();
     let raw = {
         let (mut major, mut minor, mut patch) = (0u32, 0u32, 0u32);
-        let status = unsafe {
-            ffi::cuestGetMajorVersion(context.raw_handle(), &mut major);
-            ffi::cuestGetMinorVersion(context.raw_handle(), &mut minor);
-            ffi::cuestGetPatchVersion(context.raw_handle(), &mut patch)
+        let statuses = unsafe {
+            [
+                ffi::cuestGetMajorVersion(handle, &mut major),
+                ffi::cuestGetMinorVersion(handle, &mut minor),
+                ffi::cuestGetPatchVersion(handle, &mut patch),
+            ]
         };
-        assert_eq!(status, ffi::CUEST_STATUS_SUCCESS);
+        assert!(statuses.iter().all(|&status| status == ffi::CUEST_STATUS_SUCCESS));
         (major, minor, patch)
     };
     assert_eq!(context.version(), raw);

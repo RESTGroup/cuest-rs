@@ -78,8 +78,8 @@
 //!   (cuEST v0.3.0; default) adds direct J/K, grid-k exchange, Hessian computes
 //!   and the DF MO derivative.
 //! - **Dynamic loading** (`dynamic_loading`): the cuEST shared library is
-//!   loaded at runtime; set `CUEST_DYLOAD` or see the `ffi` module of
-//!   [`cuest_ffi`] for the search order.
+//!   loaded at runtime; set `CUEST_DYLOAD` or see [`cuest_ffi::ffi`] for the
+//!   search order.
 //! - **Static linking** (`static_linking`): links `libcuest` at build time
 //!   (`CUEST_LIB_DIR` overrides the search path).
 //! - **Fallback** (`fallback_dynamic_loading`, default): dynamic loading unless
