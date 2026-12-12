@@ -6,7 +6,7 @@ members = [
 ]
 # The offline bindings generator builds outside the workspace: its build
 # dependencies (bindgen, syn) stay out of the crates' dependency graph.
-exclude = ["tools/generate-ffi"]
+exclude = ["bindings_generator"]
 
 [workspace.package]
 edition = "2021"

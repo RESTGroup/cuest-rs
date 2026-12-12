@@ -12,9 +12,9 @@ Hand-written files that may be edited: `cuest-ffi/src/lib.rs`,
 ## Regeneration
 
 The bindings are generated from the cuEST public C headers by the
-`generate-ffi` tool under `tools/` (excluded from the cargo workspace: it
-is built, formatted and linted on its own; bindgen as a library + syn/quote
-post-processing); headers are **not** vendored in this repository
+`generate-ffi` tool under `bindings_generator/` (excluded from the cargo
+workspace: it is built, formatted and linted on its own; bindgen as a
+library + syn/quote post-processing); headers are **not** vendored in this repository
 (proprietary NVIDIA software). Bindings for **several cuEST API versions**
 live in one module with cumulative cargo features (`api-v0_2` base,
 `api-v0_3` extends it): additions are gated on the new API's feature in both
@@ -28,11 +28,11 @@ Run from the repository root:
 ```bash
 CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
 CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
-    cargo run --manifest-path tools/generate-ffi/Cargo.toml
+    cargo run --manifest-path bindings_generator/Cargo.toml
 ```
 
-The tool has its own manifest (`tools/generate-ffi/Cargo.toml`): use
-`--manifest-path tools/generate-ffi/Cargo.toml` for `cargo fmt`/`cargo clippy`
+The tool has its own manifest (`bindings_generator/Cargo.toml`): use
+`--manifest-path bindings_generator/Cargo.toml` for `cargo fmt`/`cargo clippy`
 too (CI does; `cargo fmt --all` at the root no longer covers it).
 
 Requirements: a Rust toolchain with `libclang` available (as for bindgen);
@@ -45,7 +45,7 @@ change to the tool; GitHub CI cannot, since the headers are proprietary).
 
 When adding a cuEST version (say v0.4.0):
 
-1. Add a row to `VERSIONS` in `tools/generate-ffi/src/main.rs` and a
+1. Add a row to `VERSIONS` in `bindings_generator/src/main.rs` and a
    cumulative feature `api-v0_4 = ["api-v0_3"]` to both crate manifests.
 2. Re-run the tool (above) and resolve any non-additive diff it reports.
 3. Update the version canary (`cpu_version_macros`) and the API-surface gate

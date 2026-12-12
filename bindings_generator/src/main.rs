@@ -38,7 +38,7 @@
 //! ```bash
 //! CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
 //! CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
-//!     cargo run --manifest-path tools/generate-ffi/Cargo.toml
+//!     cargo run --manifest-path bindings_generator/Cargo.toml
 //! ```
 //!
 //! `-- --check` regenerates into a temporary directory and compares against
@@ -82,12 +82,25 @@ fn header_path(install_dir: &str) -> String {
 
 // ## Paths
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+/// Repository root: the nearest ancestor of this crate that holds the
+/// `cuest-ffi` crate, whatever the generator's own depth.
+fn repo_root() -> Result<PathBuf> {
+    let mut dir = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+    loop {
+        if dir.join("cuest-ffi/Cargo.toml").is_file() {
+            return Ok(dir);
+        }
+        if !dir.pop() {
+            return Err(
+                "cannot locate the repository root: no ancestor of this crate holds `cuest-ffi/Cargo.toml`"
+                    .into(),
+            );
+        }
+    }
 }
 
-fn module_dir() -> PathBuf {
-    repo_root().join("cuest-ffi/src/ffi")
+fn module_dir() -> Result<PathBuf> {
+    Ok(repo_root()?.join("cuest-ffi/src/ffi"))
 }
 
 fn check_dir() -> PathBuf {
@@ -1071,14 +1084,16 @@ fn write_module_dir(dir: &Path, content: &Content) -> Result<Vec<PathBuf>> {
 fn main() {
     let check = std::env::args().skip(1).any(|arg| arg == "--check");
     let result = generate().and_then(|(content, report)| {
+        let module_dir = module_dir()?;
         if check {
             let dir = check_dir();
             write_module_dir(&dir, &content)?;
             let mut drifted = Vec::new();
             for (name, _) in content.files() {
-                let committed = fs::read_to_string(module_dir().join(name))
+                let committed = fs::read_to_string(module_dir.join(name))
                     .map_err(|_| format!("missing committed file src/ffi/{name}"))?;
-                if committed != fs::read_to_string(dir.join(name))? {
+                let fresh = fs::read_to_string(dir.join(name))?;
+                if committed != fresh {
                     drifted.push(name);
                 }
             }
@@ -1090,7 +1105,16 @@ fn main() {
                 Err(format!("check: DRIFTED files (regenerate and commit): {drifted:?}").into())
             }
         } else {
-            let paths = write_module_dir(&module_dir(), &content)?;
+            // Overwrite only the committed module, never an arbitrary
+            // directory.
+            if !module_dir.join("mod.rs").is_file() {
+                return Err(format!(
+                    "refusing to generate into {}: no committed `mod.rs` found",
+                    module_dir.display()
+                )
+                .into());
+            }
+            let paths = write_module_dir(&module_dir, &content)?;
             println!("Generated ({report}):");
             for path in &paths {
                 println!("  - {}", path.display());

@@ -14,9 +14,9 @@ This project is not an official NVIDIA project.
 
 ```text
 cuest-rs/
-├── cuest-ffi/          # Raw FFI bindings (auto-generated, unsafe)
-├── cuest-cudarc/       # Safe wrapper over cuest-ffi + cudarc
-└── tools/generate-ffi/ # Offline bindings generator (outside the workspace)
+├── cuest-ffi/           # Raw FFI bindings (auto-generated, unsafe)
+├── cuest-cudarc/        # Safe wrapper over cuest-ffi + cudarc
+└── bindings_generator/  # Offline bindings generator (outside the workspace)
 ```
 
 ## Crate `cuest-ffi`
@@ -28,7 +28,7 @@ cuest-rs/
 | Bound library | [![cuEST v0.2.2 \| v0.3.0](https://img.shields.io/badge/cuEST-v0.2.2%20%7C%20v0.3.0-76b900.svg)](https://developer.nvidia.com/cuest) |
 
 Raw, unsafe FFI bindings 1:1 with the cuEST C API, generated from the cuEST
-public C headers by `tools/generate-ffi` (outside the cargo workspace). Binds
+public C headers by `bindings_generator` (outside the cargo workspace). Binds
 cuEST v0.2.2 (`api-v0_2`) and v0.3.0 (`api-v0_3`, default) through
 cumulative cargo features; supports dynamic library loading (default) and
 static linking. See [cuest-ffi/readme.md](cuest-ffi/readme.md).

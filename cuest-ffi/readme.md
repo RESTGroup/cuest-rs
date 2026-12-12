@@ -77,9 +77,9 @@ driver; JIT-compiled kernels are cached under `~/.cuest_cache` by default
 ## Bindings generation
 
 Bindings are auto-generated from the cuEST public C headers by the
-`generate-ffi` tool under `tools/` (outside the cargo workspace, so its build
-dependencies stay out of the crates' dependency graph; bindgen as a library +
-syn/quote post-processing, cudarc-style). Enums are generated as
+`generate-ffi` tool under `bindings_generator/` (outside the cargo workspace,
+so its build dependencies stay out of the crates' dependency graph; bindgen as
+a library + syn/quote post-processing, cudarc-style). Enums are generated as
 `#[repr(transparent)]` newtypes with global constants (bindgen
 `newtype_global` style): same C ABI, nominally typed, and any integer value
 (including future enum members) remains valid. Headers are not vendored in
@@ -88,7 +88,7 @@ this repository (proprietary NVIDIA software).
 ```bash
 CUEST_INSTALL_DIR_V0_2=/path/to/cuest-0.2.2 \
 CUEST_INSTALL_DIR_V0_3=/path/to/cuest-0.3.0 \
-    cargo run --manifest-path tools/generate-ffi/Cargo.toml
+    cargo run --manifest-path bindings_generator/Cargo.toml
 ```
 
 The tool diffs the header sets: additions are gated on the new API's feature,

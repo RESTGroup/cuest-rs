@@ -5,7 +5,7 @@
 //! `cuest-cudarc`) over using this crate directly.
 //!
 //! The bindings are auto-generated from the cuEST public C headers by the
-//! `generate-ffi` tool under `tools/`; do not edit them manually.
+//! `generate-ffi` tool under `bindings_generator/`; do not edit them manually.
 //!
 //! cuEST itself is NVIDIA proprietary software and is not distributed with
 //! this crate; see the readme for how to obtain it and point this crate to it.

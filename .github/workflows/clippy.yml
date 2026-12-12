@@ -26,7 +26,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: rustfmt (generate-ffi tool)
         run: cargo fmt -- --check
-        working-directory: tools/generate-ffi
+        working-directory: bindings_generator
 
   clippy-generator:
     runs-on: ubuntu-latest
@@ -36,7 +36,7 @@ jobs:
         run: rustup component add clippy
       - name: clippy (generate-ffi tool)
         run: cargo clippy --all-targets -- -D warnings
-        working-directory: tools/generate-ffi
+        working-directory: bindings_generator
 
   clippy-matrix:
     runs-on: ubuntu-latest
