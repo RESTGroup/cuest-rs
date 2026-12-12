@@ -2,8 +2,12 @@ name: stable build and CPU tests
 
 # cuEST has no CPU execution path, so only the pure-Rust tests run here: the
 # in-crate unit tests are named `cpu_*` and selected with a `cpu` filter. The
-# GPU/regression tests are named `gpu_*`, `#[ignore]`d, and run locally (see the
-# crate readmes).
+# GPU/regression tests are named `gpu_*`, `#[ignore]`d, and run locally (see
+# the crate readmes).
+#
+# The API-version/loading-mode matrix mirrors clippy.yml, restricted to the
+# combinations whose test binaries can link without cuEST installed
+# (static-linking combos are covered there by check/clippy only).
 #
 # rust-toolchain.toml pins `nightly` for fmt/clippy; this job additionally
 # builds and tests with the stable toolchain so releases (published by
@@ -23,6 +27,19 @@ concurrency:
 jobs:
   test-stable:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default (api-v0_3 + fallback)
+            flags: ""
+          - name: api-v0_2 + fallback
+            flags: --no-default-features --features api-v0_2,fallback_dynamic_loading
+          - name: api-v0_2 + dynamic_loading
+            flags: --no-default-features --features api-v0_2,dynamic_loading
+          - name: api-v0_3 + dynamic_loading
+            flags: --no-default-features --features api-v0_3,dynamic_loading
+    name: stable (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
       - name: Install stable toolchain
@@ -30,6 +47,6 @@ jobs:
         with:
           components: clippy
       - name: clippy (stable)
-        run: cargo +stable clippy --all-targets --all-features -- -D warnings
+        run: cargo +stable clippy -p cuest-ffi -p cuest-cudarc ${{ matrix.flags }} --all-targets -- -D warnings
       - name: CPU tests (stable)
-        run: cargo +stable test --workspace cpu
+        run: cargo +stable test -p cuest-ffi ${{ matrix.flags }} cpu

@@ -1,9 +1,12 @@
 name: code style and linting checks
 
-# cuEST has no CPU execution path, so CI is limited to formatting and linting;
-# the GPU/regression tests are `#[ignore]`d and run locally. All commands here
-# build under the default `dynamic_loading` feature, which needs no cuEST or
-# CUDA installation at compile time.
+# cuEST has no CPU execution path, so CI is limited to formatting and
+# linting. API version (`api-v0_2`/`api-v0_3`) and loading mode
+# (`dynamic_loading`/`static_linking`/`fallback_dynamic_loading`) features
+# are checked over a matrix; `--all-features` is intentionally unused — it
+# would enable both explicit loading modes, which the build rejects by
+# design. Static-linking combos are check/clippy only (no cuEST libraries on
+# CI runners). The GPU/regression tests are `#[ignore]`d and run locally.
 
 on:
   push:
@@ -25,11 +28,37 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all -- --check
 
-  clippy:
+  clippy-generator:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install clippy
         run: rustup component add clippy
+      - name: clippy (generate-ffi tool)
+        run: cargo clippy -p generate-ffi --all-targets -- -D warnings
+
+  clippy-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default (api-v0_3 + fallback)
+            flags: ""
+          - name: api-v0_2 + fallback
+            flags: --no-default-features --features api-v0_2,fallback_dynamic_loading
+          - name: api-v0_2 + dynamic_loading
+            flags: --no-default-features --features api-v0_2,dynamic_loading
+          - name: api-v0_2 + static_linking
+            flags: --no-default-features --features api-v0_2,static_linking
+          - name: api-v0_3 + dynamic_loading
+            flags: --no-default-features --features api-v0_3,dynamic_loading
+          - name: api-v0_3 + static_linking
+            flags: --no-default-features --features api-v0_3,static_linking
+    name: clippy (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clippy
+        run: rustup component add clippy
       - name: clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy -p cuest-ffi -p cuest-cudarc ${{ matrix.flags }} --all-targets -- -D warnings
